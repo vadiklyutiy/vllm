@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runtime of the Qwen4 MoE megakernel on one EP rank.
 
-Per call: ``DispatchSort`` -> FC1 (gather + SwiGLU + NVFP4) -> FC2 (+ routed
-pre-sum into ``acc``) -> ``Combine``. One ``Qwen4MegaMoEWorkspace`` per EP
+Per call: `DispatchSort` -> FC1 (gather + SwiGLU + NVFP4) -> FC2 (+ routed
+pre-sum into `acc`) -> `Combine`. One `Qwen4MegaMoEWorkspace` per EP
 group holds every buffer and compiled kernel and is shared by all MoE layers;
 each layer only brings its weights. Launches never synchronize with the host
 and are CUDA-graph capturable.
@@ -109,10 +109,10 @@ def _switch_point(name: str) -> int:
 class Qwen4MegaMoEWeights:
     """One layer's local experts in kernel format.
 
-    ``w13``/``w13_sf`` are the FlashInfer cute_dsl FC1 layout (up/gate rows
-    interleaved in groups of 64, MMA-layout block scales); ``w2``/``w2_sf``
-    likewise for FC2. ``fc{1,2}_alpha`` are per-local-expert GEMM scales,
-    ``a1_gscale`` quantizes the layer input and ``a2_gscale`` the SwiGLU output.
+    `w13`/`w13_sf` are the FlashInfer cute_dsl FC1 layout (up/gate rows
+    interleaved in groups of 64, MMA-layout block scales); `w2`/`w2_sf`
+    likewise for FC2. `fc{1,2}_alpha` are per-local-expert GEMM scales,
+    `a1_gscale` quantizes the layer input and `a2_gscale` the SwiGLU output.
     """
 
     w13: torch.Tensor
@@ -568,7 +568,7 @@ class Qwen4MegaMoEWorkspace:
             )
 
     def tc_tensor_maps(self, w: Qwen4MegaMoEWeights):
-        """TMA descriptors of a layer's w13 and w2 for ``TcGemm``; build them
+        """TMA descriptors of a layer's w13 and w2 for `TcGemm`; build them
         before graph capture."""
         from .tc_gemm import tensor_maps
 
@@ -632,7 +632,7 @@ class Qwen4MegaMoEWorkspace:
         output: torch.Tensor,
         num_tokens_hint: int | None = None,
     ) -> torch.Tensor:
-        """``num_tokens_hint``: the max token count over the EP ranks."""
+        """`num_tokens_hint`: the max token count over the EP ranks."""
         I32, I64 = self._I32, self._I64
         m = hidden_states.shape[0]
         assert m <= self.cap

@@ -47,11 +47,11 @@ def max_num_tiles(num_tokens: int, tile: int = TILE_M) -> int:
 class SymmLayout:
     """Byte offsets inside one rank's symmetric buffer.
 
-    Slabs indexed ``[src_rank][token]`` are written by the source rank:
-    ``x``/``sf`` hold the NVFP4 token, ``ids``/``w`` its routing. ``comb`` is
-    indexed ``[expert_rank][token]`` and receives the expert rank's partial
+    Slabs indexed `[src_rank][token]` are written by the source rank:
+    `x`/`sf` hold the NVFP4 token, `ids`/`w` its routing. `comb` is
+    indexed `[expert_rank][token]` and receives the expert rank's partial
     sum of this rank's token. Counters are monotonic and compared to
-    ``(epoch + 1) * num_ctas``.
+    `(epoch + 1) * num_ctas`.
     """
 
     cap: int

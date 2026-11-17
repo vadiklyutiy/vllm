@@ -55,7 +55,7 @@ def ld_v4(addr, *, loc=None, ip=None):
 
 @dsl_user_op
 def ld_v4_pred(addr, pred, *, loc=None, ip=None):
-    """``ld_v4`` if ``pred`` != 0, else zeros without a memory access."""
+    """`ld_v4` if `pred` != 0, else zeros without a memory access."""
     res = _asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [_i64(addr, loc, ip), _i32(pred, loc, ip)],
@@ -377,7 +377,7 @@ def bulk_wait(n: int, *, loc=None, ip=None):
 
 @dsl_user_op
 def bulk_g2s(dst_smem, src, nbytes, mbar, *, loc=None, ip=None):
-    """Bulk copy global -> own smem, completing ``nbytes`` tx on ``mbar``."""
+    """Bulk copy global -> own smem, completing `nbytes` tx on `mbar`."""
     _asm(
         None,
         [_i32(dst_smem, loc, ip), _i64(src, loc, ip), _i32(nbytes, loc, ip)]
@@ -392,7 +392,7 @@ def bulk_g2s(dst_smem, src, nbytes, mbar, *, loc=None, ip=None):
 
 @dsl_user_op
 def bulk_prefetch_l2(addr, nbytes, *, loc=None, ip=None):
-    """L2 prefetch hint for ``nbytes`` (a multiple of 16) from ``addr``."""
+    """L2 prefetch hint for `nbytes` (a multiple of 16) from `addr`."""
     _asm(
         None,
         [_i64(addr, loc, ip), _i32(nbytes, loc, ip)],
@@ -422,7 +422,7 @@ def mbar_fence_init(*, loc=None, ip=None):
 
 @dsl_user_op
 def mbar_expect_tx(addr, nbytes, *, loc=None, ip=None):
-    """Arrive once on ``addr`` and expect ``nbytes`` of transactions."""
+    """Arrive once on `addr` and expect `nbytes` of transactions."""
     _asm(
         None,
         [_i32(addr, loc, ip), _i32(nbytes, loc, ip)],
@@ -435,7 +435,7 @@ def mbar_expect_tx(addr, nbytes, *, loc=None, ip=None):
 
 @dsl_user_op
 def mbar_try_wait(addr, parity, *, loc=None, ip=None):
-    """1 once the phase with ``parity`` of ``addr`` has completed."""
+    """1 once the phase with `parity` of `addr` has completed."""
     return Int32(
         _asm(
             T.i32(),
