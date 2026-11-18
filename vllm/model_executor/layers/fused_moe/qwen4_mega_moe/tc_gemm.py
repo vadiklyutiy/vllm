@@ -461,6 +461,19 @@ class TcGemm:
             if i >= LOCAL_EXPERTS:
                 src = alpha2 + Int64(i - LOCAL_EXPERTS) * 4
             alphas.append(_ldg(src, Float32))
+        # the previous call's TcGemm set them; claim before the exchange lands
+        if tidx == 0:
+            misc[_M_TAG] = _ldg(flags, sem="relaxed", scope="sys") + 1
+            misc[_M_CBASE] = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
+        if warp == PROD_WARP:  # noqa: SIM102
+            if cute.arch.lane_idx() == 0:
+                misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
+        if cutlass.const_expr(self.own_hint):
+            mask = _smem(base + L.mask, LOCAL_EXPERTS * L.mw)
+            i = tidx
+            while i < LOCAL_EXPERTS * L.mw:
+                mask[i] = Int32(0)
+                i += THREADS
         _fence_before()
         cute.arch.barrier()
         _fence_after()
@@ -475,9 +488,9 @@ class TcGemm:
             if i < 2 * LOCAL_EXPERTS:
                 alpha[i] = alphas[k]
         if cutlass.const_expr(self.own_hint):
-            self._tables_own(local, rank, flags, base)
+            self._tables_own(local, rank, base)
         else:
-            self._tables(lws, flags, base)
+            self._tables(lws, base)
         nu = misc[_M_NV]
         if warp < EPI_WARPS:
             self._epilogue(local, lws, gs2_ptr, acc, rq, rs, wfl, base, nu)
@@ -513,11 +526,10 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _tables(self, lws, flags, base):
-        """All threads: the call's tag, the CTA's first claimed job number
-        and the virtual experts (`vinfo`, their count in `misc`): each
-        tile of DispatchSort's tables in chunks of up to `nb` tokens, in
-        tile order."""
+    def _tables(self, lws, base):
+        """All threads: the virtual experts (`vinfo`, their count in
+        `misc`): each tile of DispatchSort's tables in chunks of up to `nb`
+        tokens, in tile order."""
         L, ll = self.L, self.ll
         nb = self.nb
         tidx, _, _ = cute.arch.thread_idx()
@@ -533,13 +545,6 @@ class TcGemm:
             t = cutlass.min(tidx * L.tpt + k, L.max_tiles - 1)
             exps.append(_ldg(lws + ll.tile_expert + t * 4))
             lims.append(_ldg(lws + ll.tile_limit + t * 4))
-        ep = Int32(0)
-        cbase = Int32(0)
-        if tidx == 0:
-            ep = _ldg(flags, sem="relaxed", scope="sys")
-            cbase = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
-        if warp == PROD_WARP and lane == 0:
-            misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
         cnts = []
         own = Int32(0)
         for k in cutlass.range_constexpr(L.tpt):
@@ -556,9 +561,6 @@ class TcGemm:
                 x = x + y
         if lane == 31:
             wsum[warp] = x
-        if tidx == 0:
-            misc[_M_TAG] = ep + 1
-            misc[_M_CBASE] = cbase
         cute.arch.barrier()
         pre = Int32(0)
         tot = Int32(0)
@@ -585,7 +587,7 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _tables_own(self, local, rank, flags, base):
+    def _tables_own(self, local, rank, base):
         """All threads: like `_tables`, but from the received routing (rows
         `source * own_hint + token`): a row mask per local expert, then
         chunks of up to `nb` of each expert's pairs by row, the experts in
@@ -615,18 +617,6 @@ class TcGemm:
             q = r // hm
             row = Int64(q * self.cap + r - q * hm)
             ids.append(_ldg(local + sl.ids + (row * SLOTS + p - r * SLOTS) * 4))
-        ep = Int32(0)
-        cbase = Int32(0)
-        if tidx == 0:
-            ep = _ldg(flags, sem="relaxed", scope="sys")
-            cbase = _ldg(flags + _F_BASE * 4, sem="relaxed", scope="sys")
-        if warp == PROD_WARP and lane == 0:
-            misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
-        i = tidx
-        while i < LOCAL_EXPERTS * mw:
-            mask[i] = Int32(0)
-            i += THREADS
-        cute.arch.barrier()
         les = []
         for k in cutlass.range_constexpr(L.npt):
             p = tidx + THREADS * k
@@ -660,9 +650,6 @@ class TcGemm:
                 x = x + y
         if lane == 31:
             wsum[warp] = x
-        if tidx == 0:
-            misc[_M_TAG] = ep + 1
-            misc[_M_CBASE] = cbase
         cute.arch.barrier()
         pre = Int32(0)
         tot = Int32(0)
