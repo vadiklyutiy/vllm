@@ -149,7 +149,7 @@ MoEBackend = Literal[
 
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
-QWEN4_MEGA_MOE = "qwen4_mega_moe"
+QWEN4_MEGA_MOE: Final = "qwen4_mega_moe"
 
 # Backends implemented by the shared FlashInfer MoE-EP adapter.
 FLASHINFER_MOE_EP_BACKENDS = frozenset(
@@ -547,6 +547,12 @@ class KernelConfig:
             validate_flashinfer_moe_ep_model(
                 self.moe_backend, vllm_config.model_config.architectures
             )
+            if self.moe_backend == QWEN4_MEGA_MOE:
+                from vllm.models.qwen4_exp.nvidia.moe.deployment import (
+                    validate_qwen4_mega_moe_deployment,
+                )
+
+                validate_qwen4_mega_moe_deployment(vllm_config)
         bind_passthrough_all2all_backend(self.moe_backend, vllm_config.parallel_config)
 
         platform_op_priority = current_platform.get_default_ir_op_priority(vllm_config)
