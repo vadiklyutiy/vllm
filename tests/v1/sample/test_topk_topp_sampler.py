@@ -1518,6 +1518,45 @@ class TestFlashInferDistributionMatch:
         )
 
 
+@pytest.mark.skipif(
+    not FLASHINFER_TOPK_TOPP_SUPPORTED,
+    reason="FlashInfer top-k/top-p sampler requires CUDA "
+    "and a GPU with FlashInfer support.",
+)
+@pytest.mark.parametrize(
+    "values,k,p",
+    [
+        # 18 distinct logits, then 5 tied at ranks 19 to 23.
+        ([10 - 0.25 * i for i in range(18)] + [5.0] * 5, 20, None),
+        ([10 - 0.25 * i for i in range(18)] + [5.0] * 5, 20, 1.0),
+        # Probs .46 .17 .17 .17 .02: p=0.7 is reached inside the tied group.
+        ([3.0, 2.0, 2.0, 2.0, 0.0], None, 0.7),
+        ([3.0, 2.0, 2.0, 2.0, 0.0], 20, 0.7),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_flashinfer_sample_keeps_mask_support_on_ties(values, k, p, dtype):
+    """FlashInfer draws only and all the tokens `apply_top_k_top_p` keeps when
+    logits tie at the cut, so the sampler path a batch takes (or spec decoding)
+    does not change which tokens a request can get."""
+    from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sample
+
+    torch.set_default_device(DEVICE_TYPE)
+    logits = torch.full((1, 1024), -30.0, dtype=dtype)
+    logits[0, : len(values)] = torch.tensor(values)
+    k1 = None if k is None else torch.tensor([k], dtype=torch.int32)
+    p1 = None if p is None else torch.tensor([p], dtype=torch.float32)
+    kept = apply_top_k_top_p(logits.clone().float(), k1, p1).isfinite().nonzero()[:, 1]
+
+    rows = 1 << 16
+    sampled = flashinfer_sample(
+        logits.expand(rows, -1).contiguous(),
+        None if k1 is None else k1.repeat(rows),
+        None if p1 is None else p1.repeat(rows),
+    )
+    assert sampled.unique().tolist() == kept.tolist()
+
+
 # =============================================================================
 # CPU kernel tests
 # =============================================================================

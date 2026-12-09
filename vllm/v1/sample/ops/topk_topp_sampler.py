@@ -355,31 +355,13 @@ def flashinfer_sample(
     p: torch.Tensor | None,
     generators: dict[int, torch.Generator] = {},  # noqa
 ) -> torch.Tensor:
-    """Sample from the logits using FlashInfer.
+    """Sample from the logits using FlashInfer, after `apply_top_k_top_p`.
 
-    Statistically, this function is equivalent to top-k/top-p filtering followed by
-    weighted random sampling. However, this function is faster because it avoids
-    sorting the logits tensor via rejection sampling.
+    The mask is vLLM's, so ties at the cut keep the same tokens as on every other
+    path; FlashInfer's top-k/top-p kernels would keep all the tied tokens.
     """
     import flashinfer
 
     assert not (k is None and p is None)
-    if k is None:
-        # Top-p only.
-        probs = logits.softmax(dim=-1, dtype=torch.float32)
-        next_token_ids = flashinfer.sampling.top_p_sampling_from_probs(
-            probs, p, deterministic=True
-        )
-    elif p is None:
-        # Top-k only.
-        probs = logits.softmax(dim=-1, dtype=torch.float32)
-        next_token_ids = flashinfer.sampling.top_k_sampling_from_probs(
-            probs, k, deterministic=True
-        )
-    else:
-        # Both top-k and top-p.
-        next_token_ids = flashinfer.sampling.top_k_top_p_sampling_from_logits(
-            logits, k, p, deterministic=True
-        )
-
-    return next_token_ids.view(-1)
+    logits = apply_top_k_top_p(logits.to(torch.float32, copy=True), k, p)
+    return flashinfer.sampling.sampling_from_logits(logits)
