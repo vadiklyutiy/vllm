@@ -20,53 +20,55 @@ OFF = 1 << 30
 SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # DispatchSort does not sort and launches TcGemm at its start; TcGemm
     # builds its expert tables from the received routing.
-    "TINY_SORT": {2: 128, 4: 64, 8: 64},
+    "TINY_SORT": {1: 128, 2: 128, 4: 64, 8: 64},
     # Lamport dispatch (with TINY_SORT and the Lamport combine): every token
     # slot of TcGemm's own tables goes into the receivers' armed landing rows
-    # without exchange signals; TcGemm polls them.
-    "LAMPORT_DISPATCH_MAX": {2: 112, 4: 64, 8: 64},
+    # without exchange signals; TcGemm polls them. Not on EP1 (no Lamport
+    # combine).
+    "LAMPORT_DISPATCH_MAX": {1: 0, 2: 112, 4: 64, 8: 64},
     # The Lamport dispatch that routes the tokens launches TcGemm after its
     # tokens instead of at its start, so the shared expert's down projection
     # gets SMs before TcGemm's persistent CTAs (else it runs next to Combine).
-    "LATE_TRIGGER_MIN": {2: 49, 4: 57, 8: OFF},
-    "LATE_TRIGGER_MAX": {2: 64, 4: 64, 8: 0},
+    "LATE_TRIGGER_MIN": {1: OFF, 2: 49, 4: 57, 8: OFF},
+    "LATE_TRIGGER_MAX": {1: 0, 2: 64, 4: 64, 8: 0},
     # DispatchSort / Combine on `small_ctas` CTAs up to these, then one per
     # SM: fewer CTA arrivals to count, more SMs left to the GEMMs. DEP2's
     # DispatchSort, which routes the tokens, is faster on all SMs above TC_MAX.
-    "SMALL_DISPATCH": {2: 432, 4: 1920, 8: 1664},
+    "SMALL_DISPATCH": {1: 2048, 2: 432, 4: 1920, 8: 1664},
     "SMALL_COMBINE": 112,
     # Combine claims rows from an atomic cursor instead of a fixed stride
     # (the chunked combine always does), so CTAs that push faster take more.
-    "COMBINE_DYN_MIN": {2: 1280, 4: 1024, 8: 192},
+    # The EP1 Combine (a copy) has neither.
+    "COMBINE_DYN_MIN": {1: OFF, 2: 1280, 4: 1024, 8: 192},
     # FC2 writes rows with a single local expert straight into the home
     # rank's combine slot (no acc row, no Combine push); this rules out the
-    # Lamport combine.
-    "DIRECT_MIN": {2: OFF, 4: 513, 8: 192},
+    # Lamport combine. On EP1 every row has all its experts local.
+    "DIRECT_MIN": {1: OFF, 2: OFF, 4: 513, 8: 192},
     # Combine reduces token chunks while later chunks are still being pushed.
-    "CHUNKED_MIN": {2: 3584, 4: 3456, 8: 3072},
+    "CHUNKED_MIN": {1: OFF, 2: 3584, 4: 3456, 8: 3072},
     # Streaming dispatch: FC1's first CTAs push the token rows while the tiles
     # of the expert groups that arrived run; it gives up FC1's tile pairs and
-    # exact weight prefetch.
-    "STREAM_MIN": {2: OFF, 4: 6400, 8: 5120},
+    # exact weight prefetch. EP1 has nothing to push.
+    "STREAM_MIN": {1: OFF, 2: OFF, 4: 6400, 8: 5120},
     # The GEMMs load their weights L2 evict-first so the weight stream does
     # not push FC1's output out of L2 before FC2 reads it.
-    "EVICT_FIRST_MAX": 6144,
+    "EVICT_FIRST_MAX": {1: 16384, 2: 6144, 4: 6144, 8: 6144},
     # DispatchSort (with PDL) launches FC1 right after its own grid dependency
     # wait instead of after the exchange, so FC1's guessed weight prefetch
     # overlaps the exchange (TcGemm has none); with the small DispatchSort.
-    "EARLY_TRIGGER_MAX": {2: 768, 4: 1920, 8: 768},
+    "EARLY_TRIGGER_MAX": {1: 768, 2: 768, 4: 1920, 8: 768},
     # FC1 on (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
     # weight stages of same-expert pairs by TMA multicast; DispatchSort lists
     # the experts with an even tile count first. Not when streaming.
-    "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736},
+    "FC1_PAIR_MIN": {1: 385, 2: 385, 4: 1536, 8: 736},
     # One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) instead of
     # FC1 and FC2 while its jobs of up to 32 tokens of one expert read each
     # expert's weights about once, also with skewed routing. TcGemm's tables
     # are sized for this value at creation.
-    "TC_MAX": {2: 432, 4: 176, 8: 104},
+    "TC_MAX": {1: 1280, 2: 432, 4: 176, 8: 104},
     # The flat combine reduces each token on two warps (column halves): one
     # round of loads instead of two.
-    "REDUCE_SPLIT_MAX": {2: 640, 4: 512, 8: 3071},
+    "REDUCE_SPLIT_MAX": {1: 0, 2: 640, 4: 512, 8: 3071},
     # The small DispatchSort / Combine on `few_ctas` CTAs up to this.
     "FEW_CTAS_MAX": 16,
     # One FC1 warp loads the A scales with 16 B loads instead of 4 B LDGSTS
@@ -74,7 +76,7 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     "FC1_SFA_WARP_MIN": {n: 7168 // n for n in EP_SIZES},
     # FC2's clusters take contiguous M ranges for one N tile pair at a time
     # and keep an expert's B tile in smem over its consecutive M tiles.
-    "FC2_B_RUNS_MIN": {2: 3584, 4: 3072, 8: OFF},
+    "FC2_B_RUNS_MIN": {1: OFF, 2: 3584, 4: 3072, 8: OFF},
 }
 
 # TcGemm's own tables are built for up to these many tokens per source.

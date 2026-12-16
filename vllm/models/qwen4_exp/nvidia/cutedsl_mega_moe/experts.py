@@ -80,6 +80,11 @@ class Qwen4MegaMoEExperts(SelfDispatchingExperts):
         return qwen4_mega_moe_unsupported_reasons(moe_config)
 
     @staticmethod
+    def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
+        # One GPU (EP1): no EP, and `tp_size` spans every device.
+        return moe_parallel_config.use_ep or moe_parallel_config.tp_size == 1
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return supports_current_device()
 
@@ -173,7 +178,9 @@ class Qwen4MegaMoEExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-        return moe_parallel_config.use_ep and not moe_parallel_config.enable_eplb
+        p = moe_parallel_config
+        # one GPU (EP1): no EP, and `tp_size` spans every device
+        return (p.use_ep or p.tp_size == 1) and not p.enable_eplb
 
     @staticmethod
     def _supports_routing_method(

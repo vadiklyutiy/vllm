@@ -164,8 +164,9 @@ class Qwen4MegaMoEWorkspace:
 
         # Up to LAMPORT_ROWS (at most cap) tokens the flat combine stores the
         # rows into the home ranks' armed landing rows without completion
-        # signals.
-        tuning = default_tuning(geo.num_ranks, sl.lrows)
+        # signals; on one GPU TcGemm / FC2 write the output and there is no
+        # Lamport combine.
+        tuning = default_tuning(geo.num_ranks, sl.lrows if geo.num_ranks > 1 else 0)
         if tuning.tc_max > tc_limit(geo):
             raise ValueError(
                 f"qwen4_mega_moe: TC_MAX={tuning.tc_max} is above "
@@ -225,7 +226,7 @@ class Qwen4MegaMoEWorkspace:
             kernel = DispatchSort(self.cap, self.geo, num_ctas, **variant)
             z64, z32 = Int64(0), Int32(0)
             fn = cute.compile(
-                kernel, z64, z64, z64, z32, z64, z64, z32, z64, current_cu_stream()
+                kernel, z64, z64, z64, z64, z32, z64, z64, z32, z64, current_cu_stream()
             )
             self._dispatch_fns[key] = fn
         return fn
@@ -294,9 +295,9 @@ class Qwen4MegaMoEWorkspace:
             prefetch_tables=prefetch_tables,
         )
 
-    def _fc2(self, w: Qwen4MegaMoEWeights, v: Variants) -> None:
+    def _fc2(self, w: Qwen4MegaMoEWeights, v: Variants, acc: torch.Tensor) -> None:
         """FC2's CTAs L2-prefetch the weights of their first tile while FC1
-        finishes."""
+        finishes. It sums the routed rows into `acc`."""
         gemm_api.fc2(
             a=self.inter,
             b=w.w2,
@@ -307,8 +308,8 @@ class Qwen4MegaMoEWorkspace:
             num_non_exiting_tiles=self.ntiles,
             tile_idx_to_mn_limit=self.tile_limit,
             permuted_idx_to_expanded_idx=self.perm,
-            token_final_scales=self.recv_w,
-            out=self.acc,
+            token_final_scales=self.recv_w[: acc.shape[0]],
+            out=acc,
             direct_write_home_rank=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
                 if v.direct
@@ -324,11 +325,13 @@ class Qwen4MegaMoEWorkspace:
         evict_first: bool,
         own_hint: int,
         lamport: bool,
+        acc: torch.Tensor,
     ):
         """`own_hint` > 0: TcGemm builds its tables from the received routing
         of up to that many tokens per source; then DispatchSort launches it at
         its start and it waits for the exchange itself (`lamport`: polls the
-        Lamport dispatch's landing rows)."""
+        Lamport dispatch's landing rows). It sums the routed rows into
+        `acc`."""
         args = [
             Int64(self.buf.data_ptr()),
             Int32(self.rank),
@@ -340,7 +343,7 @@ class Qwen4MegaMoEWorkspace:
             Int64(w.fc1_alpha.data_ptr()),
             Int64(w.fc2_alpha.data_ptr()),
             Int64(w.a2_gscale.data_ptr()),
-            Int64(self.acc.data_ptr()),
+            Int64(acc.data_ptr()),
             Int64(self.inter.data_ptr()),
             Int64(self.inter_sf.data_ptr()),
             Int64(self.tc_job_flags.data_ptr()),
@@ -404,6 +407,11 @@ class Qwen4MegaMoEWorkspace:
             disp_w = topk_weights.data_ptr()
         hs = hidden_states.contiguous()
         v = self.variants(hint)
+        # One GPU: DispatchSort zeroes the output rows, TcGemm / FC2 sum the
+        # routed rows straight into them and the Combine only advances the
+        # epoch.
+        one_gpu = self.geo.num_ranks == 1
+        acc = output[:m] if one_gpu else self.acc
         disp = self._dispatch_kernel(
             self._ctas(v.small_dispatch, v.few_ctas),
             pdl=not v.stream,
@@ -418,7 +426,7 @@ class Qwen4MegaMoEWorkspace:
             routes=routes,
         )
         comb = self._combine_kernel(
-            self._ctas(v.small_combine, v.few_ctas),
+            self._ctas(v.small_combine or one_gpu, v.few_ctas or one_gpu),
             dyn=v.dyn,
             direct_write_home_rank=v.direct,
             chunked=v.chunked,
@@ -430,6 +438,7 @@ class Qwen4MegaMoEWorkspace:
         )
         disp(
             Int64(hs.data_ptr()),
+            Int64(output.data_ptr()),
             Int64(disp_ids),
             Int64(disp_w),
             Int32(m),
@@ -440,10 +449,10 @@ class Qwen4MegaMoEWorkspace:
             current_cu_stream(),
         )
         if v.tc:
-            self._tc(w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0)
+            self._tc(w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0, acc)
         else:
             self._fc1(w, v.stream, v.evict_first, v.pair, v.sfa_warp, v.early_trigger)
-            self._fc2(w, v)
+            self._fc2(w, v, acc)
         comb(
             Int64(output.data_ptr()),
             Int64(comb_ids),

@@ -132,12 +132,12 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     if model_config.dtype != torch.bfloat16:
         reasons.append(f"dtype {model_config.dtype} (needs bfloat16)")
 
-    if not parallel.enable_expert_parallel:
-        reasons.append("expert parallelism off (needs --enable-expert-parallel)")
     if parallel.data_parallel_size not in EP_SIZES:
         reasons.append(
-            f"data parallel size {parallel.data_parallel_size} (needs 2, 4 or 8)"
+            f"data parallel size {parallel.data_parallel_size} (needs 1, 2, 4 or 8)"
         )
+    elif parallel.data_parallel_size > 1 and not parallel.enable_expert_parallel:
+        reasons.append("expert parallelism off (needs --enable-expert-parallel)")
     for what, size in (
         ("tensor", parallel.tensor_parallel_size),
         ("pipeline", parallel.pipeline_parallel_size),
@@ -257,7 +257,7 @@ def validate_qwen4_mega_moe_deployment(vllm_config: "VllmConfig") -> None:
         raise ValueError(
             f"moe_backend={QWEN4_MEGA_MOE!r} does not support this deployment: "
             f"{'; '.join(reasons)}. It runs the routed experts of "
-            "Qwen3.8-Flash-Next NVFP4 on SM100/SM103 with "
+            "Qwen3.8-Flash-Next NVFP4 on SM100/SM103 on one GPU, or with "
             "--data-parallel-size 2, 4 or 8, --tensor-parallel-size 1 and "
             "--enable-expert-parallel."
         )

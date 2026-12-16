@@ -84,8 +84,8 @@ SLICE_SF = KC // 16
 JOB_FLAGS = FC1_JOBS
 # tokens per virtual expert (the UMMA N, at most 32)
 NB = 32
-# list positions in `vinfo` have 16 bits
-POS_LIMIT = 1 << 16
+# list positions in `vinfo` have 17 bits
+POS_LIMIT = 1 << 17
 # flag words: the last call's tag at 0, the call's first job number, FC2 jobs
 # that read their intermediates, the claim counter (128 B apart)
 _F_BASE = 16
@@ -145,12 +145,14 @@ class _Layout:
         self.max_tiles = geo.max_num_tiles(max_recv)
         self.tpt = (self.max_tiles + THREADS - 1) // THREADS
         self.pairs = 0
+        # own tables: local experts per thread
+        self.epp = (geo.local_experts + THREADS - 1) // THREADS
         if own_hint:
             self.rows = geo.num_ranks * own_hint
             self.pairs = self.rows * SLOTS
             self.mw = (self.rows + 31) // 32
             self.npt = (self.pairs + THREADS - 1) // THREADS
-            assert self.pairs < POS_LIMIT and geo.local_experts <= THREADS
+            assert self.pairs < 1 << 16
         else:
             assert self.max_tiles * TILE_M < POS_LIMIT and geo.local_experts <= 512
         self.nvmax = max_vexperts(geo, max_recv, nb, own_hint)
@@ -188,7 +190,7 @@ class _Layout:
         size."""
         self.gbuf = nstages * self.stage
         self.alpha = self.gbuf + 2 * self.gsz
-        # per virtual expert: expert | first list position << 9 | tokens << 25
+        # per virtual expert: expert | first list position << 9 | tokens << 26
         self.vinfo = self.alpha + 2 * self.local_experts * 4
         self.wsum = self.vinfo + self.nvmax * 4
         # own tables: list position of each expert's first pair, then the
@@ -419,7 +421,7 @@ class TcGemm:
         """(local expert, first perm position, tokens) of virtual expert
         `v`."""
         x = _smem(base + self.L.vinfo, self.L.nvmax)[v]
-        return x & 511, (x >> 9) & 65535, x >> 25
+        return x & 511, (x >> 9) & (POS_LIMIT - 1), (x >> 26) & 63
 
     @cute.jit
     def _pair(self, lws, base, pos):
@@ -614,7 +616,7 @@ class TcGemm:
                 vinfo[vb + j] = (
                     exps[k]
                     | ((t * TILE_M + nb * j) << 9)
-                    | (cutlass.min(c - nb * j, nb) << 25)
+                    | (cutlass.min(c - nb * j, nb) << 26)
                 )
                 j += 1
             vb = vb + j
@@ -685,12 +687,21 @@ class TcGemm:
                     scope="cta",
                 )
         cute.arch.barrier()
-        c = Int32(0)
-        if tidx < self.geo.local_experts:
-            for w in cutlass.range_constexpr(mw):
-                c = c + cute.arch.popc(mask[tidx * mw + w])
-        nv = (c + nb - 1) // nb
-        own = (c << 16) | nv
+        # experts tidx * epp .. tidx * epp + epp - 1 of this thread
+        epp = L.epp
+        cs = []
+        nvs = []
+        own = Int32(0)
+        for q in cutlass.range_constexpr(epp):
+            e = tidx * epp + q
+            c = Int32(0)
+            if e < self.geo.local_experts:
+                for w in cutlass.range_constexpr(mw):
+                    c = c + cute.arch.popc(mask[e * mw + w])
+            nv = (c + nb - 1) // nb
+            cs.append(c)
+            nvs.append(nv)
+            own = own + ((c << 16) | nv)
         x = warp_incl_scan(lane, own)
         if lane == 31:
             wsum[warp] = x
@@ -705,14 +716,20 @@ class TcGemm:
         ex = x - own + pre
         pb = ex >> 16
         vb = ex & 0xFFFF
-        if tidx < self.geo.local_experts:
-            pbase[tidx] = pb
-            j = Int32(0)
-            while j < nv:
-                vinfo[vb + j] = (
-                    tidx | ((pb + nb * j) << 9) | (cutlass.min(c - nb * j, nb) << 25)
-                )
-                j += 1
+        for q in cutlass.range_constexpr(epp):
+            e = tidx * epp + q
+            if e < self.geo.local_experts:
+                pbase[e] = pb
+                j = Int32(0)
+                while j < nvs[q]:
+                    vinfo[vb + j] = (
+                        e
+                        | ((pb + nb * j) << 9)
+                        | (cutlass.min(cs[q] - nb * j, nb) << 26)
+                    )
+                    j += 1
+            pb = pb + cs[q]
+            vb = vb + nvs[q]
         if tidx == 0:
             misc[_M_NV] = tot & 0xFFFF
         cute.arch.barrier()

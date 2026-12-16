@@ -187,7 +187,7 @@ class Combine:
         tidx, _, _ = cute.arch.thread_idx()
         # push slots (the Lamport combine stores rows straight from registers)
         s_slots = None
-        if cutlass.const_expr(not self.lamport):
+        if cutlass.const_expr(not self.lamport and self.geo.num_ranks > 1):
             s_slots = (
                 cutlass.utils.SmemAllocator()
                 .allocate_array(
@@ -227,7 +227,10 @@ class Combine:
             es.append(es[-1] + rot[q])
         total = es.pop()
         pb = [ptx.ld_b64(peers + d * 8) for d in range(self.geo.num_ranks)]
-        if cutlass.const_expr(self.chunked):
+        if cutlass.const_expr(self.geo.num_ranks == 1):
+            # One GPU: TcGemm / FC2 summed the routed rows into the output.
+            pass
+        elif cutlass.const_expr(self.chunked):
             self._combine_chunked(
                 out, ids, m, acc, rank, lws, s_slots, local, lids, ep, pb, mr, lo_e
             )
