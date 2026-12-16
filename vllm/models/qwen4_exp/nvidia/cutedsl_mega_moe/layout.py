@@ -318,6 +318,8 @@ class LocalLayout:
             ("tile_expert", self.max_tiles * 4, LINE),
             ("tile_limit", self.max_tiles * 4, LINE),
             ("perm", self.max_perm * 4, LINE),
+            # one GPU: the router weight of each perm row (FC2's row scales)
+            ("wperm", self.max_perm * 4 if n == 1 else 0, LINE),
             # [num_ranks * cap] local expert count of each received token row
             ("rlocal", n * cap * 4, LINE),
             # Streaming dispatch (sender side): push cursor, push CTA arrivals
@@ -405,6 +407,10 @@ class LocalLayout:
     @property
     def perm(self) -> int:
         return self._off["perm"]
+
+    @property
+    def wperm(self) -> int:
+        return self._off["wperm"]
 
     @property
     def rlocal(self) -> int:

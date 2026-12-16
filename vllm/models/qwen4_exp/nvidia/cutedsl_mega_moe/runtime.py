@@ -157,6 +157,9 @@ class Qwen4MegaMoEWorkspace:
         self.tile_expert = i32[ll.tile_expert // 4 : ll.tile_expert // 4 + ll.max_tiles]
         self.tile_limit = i32[ll.tile_limit // 4 : ll.tile_limit // 4 + ll.max_tiles]
         self.perm = i32[ll.perm // 4 : ll.perm // 4 + ll.max_perm]
+        self.wperm = i32[ll.wperm // 4 : ll.wperm // 4 + ll.max_perm].view(
+            torch.float32
+        )
         self.ntiles = i32[ll.ntiles // 4 : ll.ntiles // 4 + 1]
         self.topk_ids = i32[ll.topk_ids // 4 :][: self.cap * TOPK].view(-1, TOPK)
         self.inter = torch.empty(
@@ -348,6 +351,7 @@ class Qwen4MegaMoEWorkspace:
             register_reduce=one_gpu,
             epoch=self.lws.data_ptr() + self.ll.epoch if one_gpu else 0,
             resident_b=one_gpu,
+            permuted_scales=self.wperm if one_gpu else None,
         )
 
     def _tc(

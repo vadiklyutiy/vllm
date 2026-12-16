@@ -271,6 +271,7 @@ def fc2(
     register_reduce: bool = False,
     epoch: int = 0,
     resident_b: bool = False,
+    permuted_scales: torch.Tensor | None = None,
 ) -> None:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -314,6 +315,8 @@ def fc2(
             increments at its end.
         resident_b: B gets its own pipeline of one stage per K tile also
             without `b_runs`.
+        permuted_scales: (permuted_m,) float32: the router weight of each
+            permuted row, read instead of the `token_final_scales` gather.
 
     """
     permuted_m = a.shape[0]
@@ -343,6 +346,7 @@ def fc2(
         cutlass.Int64(b.data_ptr()),
         cutlass.Int64(b_scale.data_ptr()),
         cutlass.Int64(epoch),
+        cutlass.Int64(0 if permuted_scales is None else permuted_scales.data_ptr()),
     )
     ptrs = (
         make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
@@ -371,6 +375,7 @@ def fc2(
         resident_b_k_tiles,
         b_runs,
         register_reduce,
+        permuted_scales is not None,
     )
     compiled = _fc2_cache.get(key)
     if compiled is None:
@@ -384,6 +389,7 @@ def fc2(
             resident_b_k_tiles=resident_b_k_tiles,
             b_runs=b_runs,
             register_reduce=register_reduce,
+            permuted_scales=permuted_scales is not None,
         )
         compiled = _fc2_cache[key] = cute.compile(
             gemm.wrapper,

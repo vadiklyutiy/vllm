@@ -62,7 +62,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from vllm.cute_utils import EVICT_FIRST, EVICT_LAST, EVICT_NORMAL
+from vllm.cute_utils import EVICT_FIRST, EVICT_LAST, EVICT_NORMAL, recast_val
 
 from .. import ptx, umma
 from .utils import blk_reduce_bf16, prefetch_b_tile, red_add_bf16x2_v4
@@ -93,8 +93,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         resident_b_k_tiles: int = 0,
         b_runs: bool = False,
         register_reduce: bool = False,
+        permuted_scales: bool = False,
     ):
         self.sf_vec_size = sf_vec_size
+        # The router weight of each permuted row is read in permuted order
+        # (float32 at pscale_addr) instead of gathered from token_final_scales.
+        self.permuted_scales = permuted_scales
         # > 0 (K // 128): B has its own pipeline of that many stages (one
         # per K tile, A gets the rest of the smem), loaded by a tile with
         # flag bit 0 and released by one with bit 1; the strided schedule
@@ -714,6 +718,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         pf_b: cutlass.Int64,
         pf_sfb: cutlass.Int64,
         epoch_addr: cutlass.Int64,
+        pscale_addr: cutlass.Int64,
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1644,8 +1649,14 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     token_idx = safe_idx // topK
                     topk_idx = safe_idx % topK
                     is_valid_row = cutlass.Int32(permuted_row < tile_info[4])
-                    gather_tok = token_idx * is_valid_row
-                    token_scale = token_final_scales[(gather_tok, topk_idx)]
+                    if cutlass.const_expr(self.permuted_scales):
+                        token_scale = recast_val(
+                            ptx.ld_b32(pscale_addr + cutlass.Int64(permuted_row) * 4),
+                            cutlass.Float32,
+                        )
+                    else:
+                        gather_tok = token_idx * is_valid_row
+                        token_scale = token_final_scales[(gather_tok, topk_idx)]
                     output_idx = token_idx
                     if cutlass.const_expr(self.direct_write_home_rank):
                         if is_valid_row != 0:
@@ -2365,6 +2376,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         pf_b: cutlass.Int64,
         pf_sfb: cutlass.Int64,
         epoch_addr: cutlass.Int64,
+        pscale_addr: cutlass.Int64,
         tile_size: cutlass.Constexpr,
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
@@ -2440,5 +2452,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 pf_b,
                 pf_sfb,
                 epoch_addr,
+                pscale_addr,
             ),
         )
