@@ -347,6 +347,7 @@ class Qwen4MegaMoEWorkspace:
             b_runs=v.fc2_b_runs,
             register_reduce=one_gpu,
             epoch=self.lws.data_ptr() + self.ll.epoch if one_gpu else 0,
+            resident_b=one_gpu,
         )
 
     def _tc(
