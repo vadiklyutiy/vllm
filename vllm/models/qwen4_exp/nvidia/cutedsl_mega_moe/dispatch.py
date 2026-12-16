@@ -315,10 +315,6 @@ class DispatchSort:
                 nxt = t + self.num_ctas * self.WARPS
                 if nxt < m:
                     _fill(ahead, self._logits(ids, nxt, lane))
-                my_id, my_w = self._route(words, w, t, lane, lws)
-                if cutlass.const_expr(count):
-                    if my_id >= 0:
-                        ptx.atom_add_shared(s_send + my_id * 4, 1)
             if cutlass.const_expr(self.geo.num_ranks == 1):
                 # One GPU: TcGemm / FC2 sum the routed rows straight into the
                 # output; the exchange signal orders this before them.
@@ -326,6 +322,11 @@ class DispatchSort:
                 dst = out + Int64(t) * ROW_BYTES
                 for j in cutlass.range_constexpr(ROW_BYTES // 512):
                     ptx_mem.st_global_v4(dst + (lane + 32 * j) * 16, z, z, z, z)
+            if cutlass.const_expr(self.routes):
+                my_id, my_w = self._route(words, w, t, lane, lws)
+                if cutlass.const_expr(count):
+                    if my_id >= 0:
+                        ptx.atom_add_shared(s_send + my_id * 4, 1)
             dst_rank = Int32(self.geo.num_ranks)
             if lane < TOPK:
                 dst_rank = my_id // self.geo.local_experts
