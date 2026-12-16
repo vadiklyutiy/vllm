@@ -76,6 +76,8 @@ if not hasattr(cutlass, "__version__"):
 # register_reduce: columns per staged chunk (rows of 128 B, one reduce
 # instruction per 4 rows)
 _CHUNK_COLS = 64
+# trim_a: A boxes of 128 / _A_SLICES rows
+_A_SLICES = 8
 
 
 class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
@@ -99,6 +101,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         b_runs: bool = False,
         register_reduce: bool = False,
         permuted_scales: bool = False,
+        trim_a: bool = False,
     ):
         self.sf_vec_size = sf_vec_size
         # The router weight of each permuted row is read in permuted order
@@ -134,6 +137,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.evict_last = b_runs and register_reduce
         # B (weight) tiles are read once per call: load them evict-first.
         self.evict_first_b = evict_first_b
+        # A is loaded in boxes of 128 / _A_SLICES rows, only those with rows
+        # below the tile's mn_limit (the MMA's rows past it are not used).
+        self.trim_a = trim_a
         self.acc_dtype = cutlass.Float32
         self.cluster_shape_mn = cluster_shape_mn
         # K dimension is deferred in _setup_attributes
@@ -481,13 +487,18 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.cluster_shape_mn, tiled_mma.thr_id
         )
         a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
+        # trim_a: the box of an _A_SLICES-CTA multicast; each slice is issued
+        # by one CTA of the cluster for all of them
+        a_vmnk = self.cluster_layout_vmnk.shape
+        if cutlass.const_expr(self.trim_a):
+            a_vmnk = ((1,), 1, _A_SLICES, 1)
         tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(
             a_op,
             a,
             a_smem_layout,
             self.mma_tiler,
             tiled_mma,
-            self.cluster_layout_vmnk.shape,
+            a_vmnk,
         )
 
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
@@ -527,6 +538,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         )
 
         a_copy_size = cute.size_in_bytes(self.a_dtype, a_smem_layout)
+        self.a_slice_bytes = a_copy_size // _A_SLICES
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
         sfa_copy_size = cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
@@ -979,6 +991,19 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             cute.group_modes(sA, 0, 3),
             cute.group_modes(tCgA, 0, 3),
         )
+        # trim_a: (smem, gmem) of every slice of an A stage
+        slices_a = []
+        if cutlass.const_expr(self.trim_a):
+            slices_a = [
+                cpasync.tma_partition(
+                    tma_atom_a,
+                    i,
+                    cute.make_layout(_A_SLICES),
+                    cute.group_modes(sA, 0, 3),
+                    cute.group_modes(tCgA, 0, 3),
+                )
+                for i in range(_A_SLICES)
+            ]
 
         #  TMA load SFA partition_S/D
         sfa_cta_layout = a_cta_layout
@@ -1267,6 +1292,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tile_info[1] = sInfo[(1, tile_info_consumer_state.index)]
             tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
             tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
+            tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
             tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
             cute.arch.fence_proxy(
@@ -1298,6 +1324,18 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     mma_tile_coord_mnl[2] * cute.size(mB_nkl, mode=[0])
                     + slice_n * self.mma_tiler[1]
                 )
+                # trim_a: the tile's slices with rows below mn_limit, and the
+                # stage bytes of the others
+                slices_ga = []
+                a_slices, a_skip = cutlass.Int32(0), cutlass.Int32(0)
+                if cutlass.const_expr(self.trim_a):
+                    slices_ga = [
+                        g[(None, mma_tile_coord_mnl[0], None, 0)] for _, g in slices_a
+                    ]
+                    rows = tile_info[4] - mma_tile_coord_mnl[0] * self.mma_tiler[0]
+                    slice_rows = self.mma_tiler[0] // _A_SLICES
+                    a_slices = (rows + slice_rows - 1) // slice_rows
+                    a_skip = (_A_SLICES - a_slices) * self.a_slice_bytes
 
                 # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt
                 ab_producer_state.reset_count()
@@ -1346,14 +1384,30 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     a_policy = (
                         EVICT_FIRST if cutlass.const_expr(self.evict_last) else None
                     )
-                    cute.copy(
-                        tma_atom_a,
-                        tAgA_k,
-                        tAsA_pipe,
-                        tma_bar_ptr=tma_bar,
-                        mcast_mask=a_full_mcast_mask,
-                        cache_policy=a_policy,
-                    )
+                    if cutlass.const_expr(self.trim_a):
+                        if a_skip > 0:
+                            with cute.arch.elect_one():
+                                ptx.mbar_complete_tx(tma_bar.toint(), a_skip)
+                        for i in cutlass.range_constexpr(_A_SLICES):
+                            if i % self.cluster_shape_mn[1] == n_rank:
+                                if i < a_slices:
+                                    cute.copy(
+                                        tma_atom_a,
+                                        slices_ga[i][(None, ab_producer_state.count)],
+                                        slices_a[i][0][(None, ab_producer_state.index)],
+                                        tma_bar_ptr=tma_bar,
+                                        mcast_mask=a_full_mcast_mask,
+                                        cache_policy=a_policy,
+                                    )
+                    else:
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_k,
+                            tAsA_pipe,
+                            tma_bar_ptr=tma_bar,
+                            mcast_mask=a_full_mcast_mask,
+                            cache_policy=a_policy,
+                        )
                     if cutlass.const_expr(not self.resident_b_k_tiles):
                         self._load_b(
                             *b_copy,
@@ -1387,6 +1441,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tile_info[1] = sInfo[(1, tile_info_consumer_state.index)]
                 tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
+                tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
                 tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
                 cute.arch.fence_proxy(

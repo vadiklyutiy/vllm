@@ -455,6 +455,20 @@ def bulk_g2s(
 
 
 @dsl_user_op
+def mbar_complete_tx(mbar, nbytes, *, loc=None, ip=None):
+    """Completes `nbytes` of the own CTA's mbarrier `mbar` transaction count
+    (bytes it expects that no copy delivers)."""
+    _asm(
+        None,
+        [_i32(mbar, loc, ip), _i32(nbytes, loc, ip)],
+        "mbarrier.complete_tx.relaxed.cta.shared::cta.b64 [$0], $1;",
+        "r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
 def bulk_prefetch_l2(addr, nbytes, *, loc=None, ip=None):
     """L2 prefetch hint for `nbytes` (a multiple of 16) from `addr`."""
     _asm(
