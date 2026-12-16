@@ -146,6 +146,13 @@ class DispatchSort:
         # Count each row's local pairs in rlocal: FC2 writes the rows with one
         # local expert straight home, Combine skips them and clears rlocal.
         self.direct_write_home_rank = direct_write_home_rank
+        # One GPU with TcGemm's own tables: a first pass routes every token
+        # and signals rout_flag, so TcGemm builds its tables and streams the
+        # weights while the rows are quantized (it waits for the exchange
+        # before it stages them).
+        self.early_routing = geo.num_ranks == 1 and not (
+            sort or lamport_rows or stream_group
+        )
         # > 0: streaming dispatch with groups of this many local experts. Only
         # routing is exchanged here; every token row goes to this rank's own
         # slab and into the push list of each remote destination, ordered by
@@ -298,6 +305,27 @@ class DispatchSort:
         gs = recast_val(ptx.ld_b32(gs_ptr), Float32)
         inv_gs = cute.arch.rcp_approx(gs)
         pb = [ptx.ld_b64(peers + d * 8) for d in range(self.geo.num_ranks)]
+        if cutlass.const_expr(self.early_routing):
+            if bidx == 0:  # noqa: SIM102
+                if tidx == 0:
+                    ptx.st_b32(local + rm_o + rank * 4, m)
+            t = bidx * self.WARPS + warp
+            while t < m:
+                my_id = Int32(-1)
+                my_w = Int32(0)
+                if cutlass.const_expr(self.routes):
+                    words = self._logits(ids, t, lane)
+                    my_id, my_w = self._route(words, w, t, lane, lws)
+                elif lane < TOPK:
+                    my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
+                    my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
+                if lane < SLOTS:
+                    row = Int64(rank * cap + t) * SLOTS + lane
+                    ptx.st_b32(local + ids_o + row * 4, my_id)
+                    ptx.st_b32(local + sl.w + row * 4, my_w)
+                t += self.num_ctas * self.WARPS
+            cute.arch.barrier()
+            signal_peers_once(lws + ll.arrive2, G, pb, sl.rout_flag, rank, ep + 1)
         slot = Int32(0)
         t = bidx * self.WARPS + warp
         if cutlass.const_expr(self.sort):
@@ -305,7 +333,8 @@ class DispatchSort:
                 if cutlass.const_expr(not self.routes):
                     self._send_counts(ids, m, lws, pb, rank, s_send, rh_o)
                 t = m
-        if cutlass.const_expr(self.routes):
+        routes = self.routes and not self.early_routing
+        if cutlass.const_expr(routes):
             # the next token's logits load during this token
             ahead = cute.make_rmem_tensor(LOGIT_WORDS, Int32)
             if t < m:
@@ -313,7 +342,7 @@ class DispatchSort:
         while t < m:
             my_id = Int32(-1)
             my_w = Int32(0)
-            if cutlass.const_expr(not self.routes):
+            if cutlass.const_expr(not (self.routes or self.early_routing)):
                 if lane < TOPK:
                     my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
                     my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
@@ -323,7 +352,7 @@ class DispatchSort:
                 b = lane + 32 * j
                 raw.append(ptx_mem.ld_global_v4(src + b * 32))
                 raw.append(ptx_mem.ld_global_v4(src + b * 32 + 16))
-            if cutlass.const_expr(self.routes):
+            if cutlass.const_expr(routes):
                 words = [ahead[j] for j in range(LOGIT_WORDS)]
                 nxt = t + self.num_ctas * self.WARPS
                 if nxt < m:
@@ -335,7 +364,7 @@ class DispatchSort:
                 dst = out + Int64(t) * ROW_BYTES
                 for j in cutlass.range_constexpr(ROW_BYTES // 512):
                     ptx_mem.st_global_v4(dst + (lane + 32 * j) * 16, z, z, z, z)
-            if cutlass.const_expr(self.routes):
+            if cutlass.const_expr(routes):
                 my_id, my_w = self._route(words, w, t, lane, lws)
                 if cutlass.const_expr(count):
                     if my_id >= 0:
@@ -348,9 +377,12 @@ class DispatchSort:
             if lane < TOPK:
                 dst_rank = my_id // self.geo.local_experts
             mask = Int32(0)
-            for d in cutlass.range_constexpr(self.geo.num_ranks):
-                if cute.arch.vote_any_sync(dst_rank == d):
-                    mask = mask | (1 << d)
+            if cutlass.const_expr(self.early_routing):
+                mask = Int32(1)
+            else:
+                for d in cutlass.range_constexpr(self.geo.num_ranks):
+                    if cute.arch.vote_any_sync(dst_rank == d):
+                        mask = mask | (1 << d)
 
             if lane == 0:
                 cute.arch.cp_async_bulk_wait_group(self.STAGES - 1, read=True)
@@ -360,13 +392,14 @@ class DispatchSort:
             pgs = [Int32(255)] * (self.geo.num_ranks - 1)
             if cutlass.const_expr(self.stream_group > 0):
                 pgs = self._push_keys(lws, t, rank, dst_rank, my_id, lane, s_seg)
-            if lane < SLOTS:
-                row = Int64(rank * cap + t) * SLOTS + lane
-                for d in cutlass.range_constexpr(self.geo.num_ranks):
-                    ptx.st_b32(pb[d] + ids_o + row * 4, my_id)
-                    # only the ranks of the token's experts read its weights
-                    if ((mask >> d) & 1) != 0:
-                        ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
+            if cutlass.const_expr(not self.early_routing):  # noqa: SIM102
+                if lane < SLOTS:
+                    row = Int64(rank * cap + t) * SLOTS + lane
+                    for d in cutlass.range_constexpr(self.geo.num_ranks):
+                        ptx.st_b32(pb[d] + ids_o + row * 4, my_id)
+                        # only the ranks of the token's experts read its weights
+                        if ((mask >> d) & 1) != 0:
+                            ptx.st_b32(pb[d] + sl.w + row * 4, my_w)
             cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_warp()
             if lane == 0:
