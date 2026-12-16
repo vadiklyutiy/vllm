@@ -320,20 +320,6 @@ def ld_acquire_sys_b64(addr, *, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def ld_relaxed_sys_b64(addr, *, loc=None, ip=None):
-    return Int64(
-        _asm(
-            T.i64(),
-            [_i64(addr, loc, ip)],
-            "ld.relaxed.sys.global.b64 $0, [$1];",
-            "=l,l,~{memory}",
-            loc,
-            ip,
-        )
-    )
-
-
 # ----------------------------------------------------------------------------
 # Shared memory (32-bit shared-window addresses)
 # ----------------------------------------------------------------------------

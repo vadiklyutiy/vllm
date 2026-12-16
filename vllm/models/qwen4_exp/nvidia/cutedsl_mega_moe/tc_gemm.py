@@ -45,7 +45,7 @@ from vllm.cute_utils import cvt, recast_val
 from vllm.utils.math_utils import round_up
 
 from . import ptx, umma
-from .comm import pick, warp_incl_scan
+from .comm import pick, wait_flag, warp_incl_scan
 from .layout import (
     DISPATCH_SENTINEL,
     HIDDEN,
@@ -770,10 +770,11 @@ class TcGemm:
         tidx, _, _ = cute.arch.thread_idx()
         if tidx < self.geo.num_ranks:
             target = _ldg(lws + self.ll.epoch, Int64, sem="relaxed", scope="sys") + 1
-            cnt = ptx.gptr(local + self.sl.disp_cnt + tidx * 8, Int64, 8)
-            while cute.arch.load(cnt, Int64, sem="relaxed", scope="sys") - target < 0:
-                pass
-            cute.arch.load(cnt, Int64, sem="acquire", scope="sys")
+            wait_flag(
+                local + self.sl.disp_cnt + tidx * 8,
+                target,
+                scope="gpu" if self.geo.num_ranks == 1 else "sys",
+            )
         cute.arch.barrier()
 
     @cute.jit
