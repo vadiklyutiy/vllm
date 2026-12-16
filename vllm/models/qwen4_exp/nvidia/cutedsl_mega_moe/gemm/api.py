@@ -267,6 +267,7 @@ def fc2(
     direct_write_home_rank: tuple[int, tuple[int, ...], int] | None = None,
     evict_first_b: bool = False,
     b_runs: bool = False,
+    register_reduce: bool = False,
 ) -> None:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -301,6 +302,9 @@ def fc2(
         b_runs: Each cluster takes a contiguous range of M tiles for each N
             tile pair in turn and keeps the B tile in smem over consecutive M
             tiles of one expert.
+        register_reduce: Reduce the rows with 16 B bf16x2 atomics from
+            registers instead of a bulk reduce per row (not with
+            `direct_write_home_rank`).
 
     """
     permuted_m = a.shape[0]
@@ -349,7 +353,14 @@ def fc2(
     stream = current_cu_stream()
 
     b_runs_k_tiles = k // 128 if b_runs else 0
-    key = (topk, mac, direct_write_home_rank is not None, evict_first_b, b_runs_k_tiles)
+    key = (
+        topk,
+        mac,
+        direct_write_home_rank is not None,
+        evict_first_b,
+        b_runs_k_tiles,
+        register_reduce,
+    )
     compiled = _fc2_cache.get(key)
     if compiled is None:
         _check_sm100(a.device)
@@ -360,6 +371,7 @@ def fc2(
             direct_write_home_rank=direct_write_home_rank is not None,
             evict_first_b=evict_first_b,
             b_runs_k_tiles=b_runs_k_tiles,
+            register_reduce=register_reduce,
         )
         compiled = _fc2_cache[key] = cute.compile(
             gemm.wrapper,

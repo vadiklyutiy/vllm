@@ -337,6 +337,7 @@ class Qwen4MegaMoEWorkspace:
             ),
             evict_first_b=v.evict_first,
             b_runs=v.fc2_b_runs,
+            register_reduce=self.geo.num_ranks == 1,
         )
 
     def _tc(
