@@ -305,10 +305,14 @@ class DispatchSort:
         gs = recast_val(ptx.ld_b32(gs_ptr), Float32)
         inv_gs = cute.arch.rcp_approx(gs)
         pb = [ptx.ld_b64(peers + d * 8) for d in range(self.geo.num_ranks)]
-        solo = None
+        writers = None
+        rows_cta = bidx
         if cutlass.const_expr(self.early_routing):
-            # only CTA 0 has tokens: it signals without arrivals
-            solo = m <= self.WARPS
+            # The next CTA takes the rows of a CTA's routed tokens (both at
+            # once); only CTAs with tokens arrive at the exchange.
+            span = (m + self.WARPS - 1) // self.WARPS
+            writers = cutlass.min(span + 1, self.num_ctas)
+            rows_cta = (bidx + self.num_ctas - 1) % self.num_ctas
             t = bidx * self.WARPS + warp
             while t < m:
                 my_id = Int32(-1)
@@ -325,7 +329,7 @@ class DispatchSort:
                     ptx.st_b32(local + sl.w + row * 4, my_w)
                 t += self.num_ctas * self.WARPS
         slot = Int32(0)
-        t = bidx * self.WARPS + warp
+        t = rows_cta * self.WARPS + warp
         if cutlass.const_expr(self.sort):
             if warp == self.WARPS:
                 if cutlass.const_expr(not self.routes):
@@ -456,7 +460,9 @@ class DispatchSort:
             cute.arch.barrier()
             signal_peers_once(lws + ll.arrive0, G, pb, sl.rout_flag, rank, ep + 1)
         else:
-            signal_peers_once(lws + ll.arrive0, G, pb, sl.disp_cnt, rank, solo=solo)
+            signal_peers_once(
+                lws + ll.arrive0, G, pb, sl.disp_cnt, rank, writers=writers
+            )
         if cutlass.const_expr(self.geo.num_ranks == 1):
             # One GPU: re-arm the previous call's routing words; TcGemm's own
             # tables poll those of the next call of that parity.

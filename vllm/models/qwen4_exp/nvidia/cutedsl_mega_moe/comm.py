@@ -13,10 +13,10 @@ NO_EXPERT = -1
 
 
 @cute.jit
-def signal_peers_once(ctr, G, pb, flag_off, rank, value=None, solo=None):
+def signal_peers_once(ctr, G, pb, flag_off, rank, value=None, writers=None):
     """The last CTA to arrive bumps every peer's flag for this rank once
-    (stores `value` into it if given); if `solo` (only CTA 0 wrote), CTA 0
-    alone, without arrivals.
+    (stores `value` into it if given). With `writers`, only CTAs below it
+    wrote and arrive (one alone without arrivals).
 
     Call after a CTA barrier that follows the CTA's (completed) remote writes.
     On one GPU (one peer: the rank itself) at GPU scope.
@@ -24,16 +24,20 @@ def signal_peers_once(ctr, G, pb, flag_off, rank, value=None, solo=None):
     tidx, _, _ = cute.arch.thread_idx()
     scope = "gpu" if len(pb) == 1 else "sys"
     if tidx == 0:
+        n = G
         arrive = Int32(1)
+        if cutlass.const_expr(writers is not None):
+            n = writers
+            arrive = Int32(cute.arch.block_idx()[0] < writers)
         last = Int32(0)
-        if cutlass.const_expr(solo is not None):
-            arrive = 1 - Int32(solo)
-            last = Int32(solo) * Int32(cute.arch.block_idx()[0] == 0)
         if arrive != 0:
-            old = cute.arch.atomic_add(ptx.gptr(ctr), 1, sem="acq_rel", scope="gpu")
-            if old == G - 1:
-                ptx.st_b32(ctr, 0)
+            if n == 1:
                 last = Int32(1)
+            else:
+                old = cute.arch.atomic_add(ptx.gptr(ctr), 1, sem="acq_rel", scope="gpu")
+                if old + 1 == n:
+                    ptx.st_b32(ctr, 0)
+                    last = Int32(1)
         if last != 0:
             # One release fence, then independent relaxed signals: chained
             # red.release ops would each wait for the previous one's ack.
