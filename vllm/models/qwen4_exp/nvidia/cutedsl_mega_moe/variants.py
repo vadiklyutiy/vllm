@@ -53,6 +53,10 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # The GEMMs load their weights L2 evict-first so the weight stream does
     # not push FC1's output out of L2 before FC2 reads it.
     "EVICT_FIRST_MAX": {1: 16384, 2: 6144, 4: 6144, 8: 6144},
+    # One GPU: FC1 stores its output L2 evict-last, so FC2 finds it in L2 and
+    # it is not written back to HBM under the weight stream (every layer
+    # reuses the buffer). With more tokens it crowds FC2's output rows out.
+    "FC1_EVICT_LAST_MAX": {1: 8192, 2: 0, 4: 0, 8: 0},
     # DispatchSort (with PDL) launches FC1 right after its own grid dependency
     # wait instead of after the exchange, so FC1's guessed weight prefetch
     # overlaps the exchange (TcGemm has none); with the small DispatchSort.
@@ -121,6 +125,7 @@ class Tuning:
     chunked_min: int
     stream_min: int
     evict_first_max: int
+    fc1_evict_last_max: int
     early_trigger_max: int
     fc1_pair_min: int
     tc_max: int
@@ -190,6 +195,7 @@ class Variants:
     pair: bool
     early_trigger: bool
     evict_first: bool
+    fc1_evict_last: bool
     sfa_warp: bool
     fc2_b_runs: bool
     chunked: bool
@@ -232,6 +238,7 @@ def select_variants(tuning: Tuning, hint: int) -> Variants:
         pair=not stream and not tc and hint >= t.fc1_pair_min,
         early_trigger=not tc and small_dispatch and hint <= t.early_trigger_max,
         evict_first=hint <= t.evict_first_max,
+        fc1_evict_last=not tc and hint <= t.fc1_evict_last_max,
         sfa_warp=not tc and hint >= t.fc1_sfa_warp_min,
         fc2_b_runs=not tc and hint >= t.fc2_b_runs_min,
         chunked=chunked,
