@@ -275,6 +275,7 @@ def fc2(
     epoch: int = 0,
     resident_b: bool = False,
     permuted_scales: torch.Tensor | None = None,
+    trim_a: bool = False,
 ) -> None:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -320,6 +321,8 @@ def fc2(
             without `b_runs`.
         permuted_scales: (permuted_m,) float32: the router weight of each
             permuted row, read instead of the `token_final_scales` gather.
+        trim_a: Load only the 16-row slices of each A tile that hold rows
+            below its mn_limit.
 
     """
     permuted_m = a.shape[0]
@@ -379,6 +382,7 @@ def fc2(
         b_runs,
         register_reduce,
         permuted_scales is not None,
+        trim_a,
     )
     compiled = _fc2_cache.get(key)
     if compiled is None:
@@ -393,6 +397,7 @@ def fc2(
             b_runs=b_runs,
             register_reduce=register_reduce,
             permuted_scales=permuted_scales is not None,
+            trim_a=trim_a,
         )
         compiled = _fc2_cache[key] = cute.compile(
             gemm.wrapper,

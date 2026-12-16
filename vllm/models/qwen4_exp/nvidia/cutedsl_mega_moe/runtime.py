@@ -352,6 +352,7 @@ class Qwen4MegaMoEWorkspace:
             epoch=self.lws.data_ptr() + self.ll.epoch if one_gpu else 0,
             resident_b=one_gpu,
             permuted_scales=self.wperm if one_gpu else None,
+            trim_a=one_gpu and v.fc2_b_runs,
         )
 
     def _tc(
