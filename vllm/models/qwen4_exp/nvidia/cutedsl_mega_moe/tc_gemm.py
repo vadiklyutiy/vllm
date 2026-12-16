@@ -368,7 +368,7 @@ class TcGemm:
         self.evict_first = evict_first
         self.lamport = lamport
         self.shared = shared
-        # one GPU: the tables wait for DispatchSort's routing pass only; the
+        # one GPU: the tables poll the routing DispatchSort writes first; the
         # routed FC1 staging and the FC2 epilogues wait for the exchange
         # (rows, gates, zeroed output rows)
         self.early_routing = self.early and geo.num_ranks == 1 and not lamport
@@ -667,7 +667,7 @@ class TcGemm:
         cute.arch.barrier()
         _fence_after()
         if cutlass.const_expr(self.early):
-            if cutlass.const_expr(not self.lamport):
+            if cutlass.const_expr(not (self.lamport or self.early_routing)):
                 self._wait_exchange(local, lws)
         else:
             cute.arch.griddepcontrol_wait()
@@ -681,7 +681,7 @@ class TcGemm:
             if i < 2 * self.geo.local_experts:
                 alpha[i] = alphas[k]
         if cutlass.const_expr(self.own_hint):
-            self._tables_own(local, land, par, rank, base)
+            self._tables_own(local, land, par, rank, m, base)
         else:
             self._tables(lws, base)
         nu = misc[_M_NV]
@@ -767,14 +767,12 @@ class TcGemm:
     @cute.jit
     def _wait_exchange(self, local, lws):
         """Thread q < num_ranks waits for source q's rows and routing
-        (as DispatchSort does; with `early_routing` the routing only), then
-        the CTA syncs."""
+        (as DispatchSort does), then the CTA syncs."""
         tidx, _, _ = cute.arch.thread_idx()
-        flags = self.sl.rout_flag if self.early_routing else self.sl.disp_cnt
         if tidx < self.geo.num_ranks:
             target = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") + 1
             wait_flag(
-                local + flags + tidx * 4,
+                local + self.sl.disp_cnt + tidx * 4,
                 target,
                 scope="gpu" if self.geo.num_ranks == 1 else "sys",
             )
@@ -845,12 +843,13 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _tables_own(self, local, land, par, rank, base):
+    def _tables_own(self, local, land, par, rank, m, base):
         """All threads: like `_tables`, but from the received routing (rows
         `source * own_hint + token`): a row mask per local expert, then
         chunks of up to `nb` of each expert's pairs by row, the experts in
         order, and the pair list (`list`). The Lamport dispatch sends every
-        row (-1 ids past a source's tokens) into the landing set `land`."""
+        row (-1 ids past a source's tokens) into the landing set `land`; with
+        `early_routing` the `m` tokens' ids are polled until they landed."""
         L, sl = self.L, self.sl
         nb = self.nb
         hm = self.own_hint
@@ -872,6 +871,13 @@ class TcGemm:
             for k in cutlass.range_constexpr(L.npt):
                 on = on | (Int32(tidx + THREADS * k < L.pairs) << k)
             ids = _landed(land + sl.lids + tidx * 4, L.npt, THREADS * 4, 1, on)
+        elif cutlass.const_expr(self.early_routing):
+            ms = [m]
+            on = Int32(0)
+            for k in cutlass.range_constexpr(L.npt):
+                on = on | (Int32(tidx + THREADS * k < m * SLOTS) << k)
+            lids = local + sl.ids + Int64(par) * sl.ids_set
+            ids = _landed(lids + tidx * 4, L.npt, THREADS * 4, 1, on)
         else:
             rm = local + sl.recv_m + par * RECV_M_SET
             ms = [
