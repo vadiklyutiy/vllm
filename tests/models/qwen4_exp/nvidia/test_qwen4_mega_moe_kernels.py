@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kernel-level checks of the Qwen4 MoE megakernel on DEP2/4/8, which routes
-the tokens from their router logits.
+"""Kernel-level checks of the Qwen4 MoE megakernel on one GPU and DEP2/4/8,
+which routes the tokens from their router logits.
 
 - `test_width_sweep`: a step at every kernel-variant boundary of the runtime
   (each `warmup_hints()` size and its neighbours, 1, 2, 3 and the capacity),
@@ -64,7 +64,7 @@ from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.variants import SWITCH_POINTS
 from vllm.utils.network_utils import get_open_port
 
 CAPACITY = 8192
-EP_SIZES = [2, 4, 8]
+EP_SIZES = [1, 2, 4, 8]
 
 # Row bound: |out_t - ref_t| <= TAU_BF16 * |ref_t| + env_t for every token t.
 # The megakernel and the reference use the same NVFP4 codes of the weights and

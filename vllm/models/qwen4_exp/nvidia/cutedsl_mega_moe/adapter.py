@@ -141,15 +141,17 @@ class Qwen4MegaMoELayer:
         self._weights = weights
         self._routes = routes
 
-    def num_tokens_hint(self) -> int:
+    def num_tokens_hint(self, num_tokens: int) -> int:
         """Token count that selects the kernel variants: the largest step over
-        the DP ranks, which every EP rank agrees on."""
+        the DP ranks, which every EP rank agrees on (one GPU: the step's)."""
         max_dp_tokens = max_num_tokens_across_dp()
         if max_dp_tokens is None:
-            raise RuntimeError(
-                "qwen4_mega_moe needs the DP ranks' token counts from the forward "
-                "context, or an explicit num_tokens_hint"
-            )
+            if self._workspace.geo.num_ranks > 1:
+                raise RuntimeError(
+                    "qwen4_mega_moe needs the DP ranks' token counts from the "
+                    "forward context, or an explicit num_tokens_hint"
+                )
+            max_dp_tokens = num_tokens
         return max(max_dp_tokens, 1)  # the warmup starts at hint 1
 
     def __call__(
@@ -161,7 +163,7 @@ class Qwen4MegaMoELayer:
         num_tokens_hint: int | None = None,
     ) -> torch.Tensor:
         if num_tokens_hint is None:
-            num_tokens_hint = self.num_tokens_hint()
+            num_tokens_hint = self.num_tokens_hint(hidden_states.shape[0])
         return self._workspace.run(
             self._weights,
             hidden_states,
@@ -184,7 +186,7 @@ class Qwen4MegaMoELayer:
         call."""
         m = hidden_states.shape[0]
         if num_tokens_hint is None:
-            num_tokens_hint = self.num_tokens_hint()
+            num_tokens_hint = self.num_tokens_hint(m)
         self._workspace.run(
             self._weights,
             hidden_states,

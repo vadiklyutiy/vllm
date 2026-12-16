@@ -157,12 +157,15 @@ class DispatchSort:
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
         self.threads = (self.WARPS + int(sort)) * 32
-        assert self.threads >= geo.sort_experts
+        # per-expert loops over the sort tables (several experts per thread
+        # on EP1)
+        self.expert_passes = (geo.sort_experts + self.threads - 1) // self.threads
 
     @cute.jit
     def __call__(
         self,
         hs: Int64,
+        out: Int64,
         ids: Int64,
         w: Int64,
         m: Int32,
@@ -173,7 +176,7 @@ class DispatchSort:
         stream: cuda.CUstream,
     ):
         # dynamic smem: the DSL sums the kernel's SmemAllocator allocations
-        self.kernel(hs, ids, w, m, gs_ptr, peers, rank, lws).launch(
+        self.kernel(hs, out, ids, w, m, gs_ptr, peers, rank, lws).launch(
             grid=[self.num_ctas, 1, 1],
             block=[self.threads, 1, 1],
             stream=stream,
@@ -184,6 +187,7 @@ class DispatchSort:
     def kernel(
         self,
         hs: Int64,
+        out: Int64,
         ids: Int64,
         w: Int64,
         m: Int32,
@@ -195,12 +199,13 @@ class DispatchSort:
         if cutlass.const_expr(self.lamport_rows > 0):
             self._lamport(hs, ids, w, m, gs_ptr, peers, rank, lws)
         else:
-            self._exchange(hs, ids, w, m, gs_ptr, peers, rank, lws)
+            self._exchange(hs, out, ids, w, m, gs_ptr, peers, rank, lws)
 
     @cute.jit
     def _exchange(
         self,
         hs: Int64,
+        out: Int64,
         ids: Int64,
         w: Int64,
         m: Int32,
@@ -233,8 +238,9 @@ class DispatchSort:
         s_cnt = s_sort + 4 * self.geo.sort_experts * 4
         s_tstart = s_sort + 5 * self.geo.sort_experts * 4
         s_misc = s_sort + 8 * self.geo.sort_experts * 4
+        # at least one 16 B line: there are no push segments on EP1
         s_seg = alloc.allocate_array(
-            Int32, 2 * self.geo.max_segs, byte_alignment=16
+            Int32, max(2 * self.geo.max_segs, 4), byte_alignment=16
         ).toint()
         s_sstart = s_seg + self.geo.max_segs * 4
         s_send = s_seg
@@ -313,6 +319,13 @@ class DispatchSort:
                 if cutlass.const_expr(count):
                     if my_id >= 0:
                         ptx.atom_add_shared(s_send + my_id * 4, 1)
+            if cutlass.const_expr(self.geo.num_ranks == 1):
+                # One GPU: TcGemm / FC2 sum the routed rows straight into the
+                # output; the exchange signal orders this before them.
+                z = Int32(0)
+                dst = out + Int64(t) * ROW_BYTES
+                for j in cutlass.range_constexpr(ROW_BYTES // 512):
+                    ptx_mem.st_global_v4(dst + (lane + 32 * j) * 16, z, z, z, z)
             dst_rank = Int32(self.geo.num_ranks)
             if lane < TOPK:
                 dst_rank = my_id // self.geo.local_experts
@@ -486,16 +499,18 @@ class DispatchSort:
                 for q in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_b32(local + sl.call_m + q * 4, ms[q])
                 ptx.st_b32(local + sl.call_m + self.geo.num_ranks * 4, par)
-            if tidx < self.geo.local_experts:
-                ce = ptx.lds_b32(s_cnt + tidx * 4)
-                ts = ptx.lds_b32(s_tstart + tidx * 4)
-                st0 = ptx.lds_b32(s_start + tidx * 4)
-                lim = st0 + ce
-                k = Int32(0)
-                while k * TILE_M < ce:
-                    ptx.st_b32(lws + ll.tile_expert + (ts + k) * 4, tidx)
-                    ptx.st_b32(lws + ll.tile_limit + (ts + k) * 4, lim)
-                    k += 1
+            for p in cutlass.range_constexpr(self.expert_passes):
+                e = tidx + p * T
+                if e < self.geo.local_experts:
+                    ce = ptx.lds_b32(s_cnt + e * 4)
+                    ts = ptx.lds_b32(s_tstart + e * 4)
+                    st0 = ptx.lds_b32(s_start + e * 4)
+                    lim = st0 + ce
+                    k = Int32(0)
+                    while k * TILE_M < ce:
+                        ptx.st_b32(lws + ll.tile_expert + (ts + k) * 4, e)
+                        ptx.st_b32(lws + ll.tile_limit + (ts + k) * 4, lim)
+                        k += 1
             self._clear_other_parity(lws, par)
             if cutlass.const_expr(self.sort):
                 cute.arch.barrier()
@@ -554,11 +569,13 @@ class DispatchSort:
         clear them for the next call."""
         ll = self.ll
         tidx, _, _ = cute.arch.thread_idx()
-        if tidx < self.geo.sort_experts:
-            ptx.st_b32(
-                lws + ll.counts + (1 - par) * self.geo.sort_experts * 4 + tidx * 4,
-                0,
-            )
+        for p in cutlass.range_constexpr(self.expert_passes):
+            e = tidx + p * self.threads
+            if e < self.geo.sort_experts:
+                ptx.st_b32(
+                    lws + ll.counts + (1 - par) * self.geo.sort_experts * 4 + e * 4,
+                    0,
+                )
         i = tidx
         while i < self.geo.max_segs:
             ptx.st_b32(lws + ll.seg_cnt + ((1 - par) * self.geo.max_segs + i) * 4, 0)
@@ -848,14 +865,16 @@ class DispatchSort:
                     ptx.atom_add_shared(s_hist + les[u] * 4, 1)
             i += 4 * T
         cute.arch.barrier()
-        if tidx < self.geo.sort_experts:
-            h = ptx.lds_b32(s_hist + tidx * 4)
-            b0 = Int32(0)
-            if h > 0:
-                b0 = cute.arch.atomic_add(
-                    ptx.gptr(counts + tidx * 4), h, sem="relaxed", scope="gpu"
-                )
-            ptx.sts_b32(s_base + tidx * 4, b0)
+        for p in cutlass.range_constexpr(self.expert_passes):
+            e = tidx + p * T
+            if e < self.geo.sort_experts:
+                h = ptx.lds_b32(s_hist + e * 4)
+                b0 = Int32(0)
+                if h > 0:
+                    b0 = cute.arch.atomic_add(
+                        ptx.gptr(counts + e * 4), h, sem="relaxed", scope="gpu"
+                    )
+                ptx.sts_b32(s_base + e * 4, b0)
         cute.arch.barrier()
 
     @cute.jit

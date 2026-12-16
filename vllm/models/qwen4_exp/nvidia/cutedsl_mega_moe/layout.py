@@ -13,8 +13,9 @@ TOPK = 10
 # Routing slots per token in the exchanged tables.
 SLOTS = TOPK
 NUM_EXPERTS = 512
-# EP sizes the kernels are built for; FC2 direct-write bases hold 8 sources.
-EP_SIZES = (2, 4, 8)
+# EP sizes the kernels are built for (1: one GPU, the exchanges stay local);
+# FC2 direct-write bases hold 8 sources.
+EP_SIZES = (1, 2, 4, 8)
 SF_VEC = 16
 X_BYTES = HIDDEN // 2
 SF_BYTES = HIDDEN // SF_VEC
