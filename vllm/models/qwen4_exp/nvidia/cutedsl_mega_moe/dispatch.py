@@ -535,8 +535,13 @@ class DispatchSort:
         # per-expert padded starts (warp 0, epl experts per lane)
         if warp == 0:
             c = []
-            nt = []
-            for k in cutlass.range_constexpr(self.epl):
+            if cutlass.const_expr(self.own_sort):
+                # the lane's experts are all local: 16 B loads, all in flight
+                for k in cutlass.range_constexpr(0, self.epl, 4):
+                    c += ptx.ld_volatile_v4_pred(
+                        local + rh_o + (lane * self.epl + k) * 4, Int32(1)
+                    )
+            for k in cutlass.range_constexpr(len(c), self.epl):
                 ck = Int32(0)
                 if cutlass.const_expr(self.sort):
                     if lane * self.epl + k < self.geo.local_experts:
@@ -547,7 +552,7 @@ class DispatchSort:
                                 + (q * self.geo.local_experts + lane * self.epl + k) * 4
                             )
                 c.append(ck)
-                nt.append((ck + TILE_M - 1) // TILE_M)
+            nt = [(ck + TILE_M - 1) // TILE_M for ck in c]
             if cutlass.const_expr(self.pair_order):
                 tot_e = Int32(0)
                 tot_o = Int32(0)
