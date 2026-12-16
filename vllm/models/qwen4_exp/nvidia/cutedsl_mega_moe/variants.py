@@ -85,7 +85,7 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     "FC1_SFA_WARP_MIN": {n: 7168 // n for n in EP_SIZES},
     # FC2's clusters take contiguous M ranges for one N tile pair at a time
     # and keep an expert's B tile in smem over its consecutive M tiles.
-    "FC2_B_RUNS_MIN": {1: 8192, 2: 3584, 4: 3072, 8: OFF},
+    "FC2_B_RUNS_MIN": {1: 6144, 2: 3584, 4: 3072, 8: OFF},
 }
 
 # TcGemm's own tables are built for up to these many tokens per source.
