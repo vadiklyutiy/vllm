@@ -270,6 +270,7 @@ def fc2(
     b_runs: bool = False,
     register_reduce: bool = False,
     epoch: int = 0,
+    resident_b: bool = False,
 ) -> None:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -303,12 +304,15 @@ def fc2(
         evict_first_b: Load B and its scales with an L2 evict-first hint.
         b_runs: Each cluster takes a contiguous range of M tiles for each N
             tile pair in turn and keeps the B tile in smem over consecutive M
-            tiles of one expert.
+            tiles of one expert (B gets its own pipeline of one stage per K
+            tile).
         register_reduce: Reduce the rows with 16 B bf16x2 atomics from
             registers instead of a bulk reduce per row (not with
             `direct_write_home_rank`).
         epoch: If nonzero, the address of an int32 that the first CTA
             increments at its end.
+        resident_b: B gets its own pipeline of one stage per K tile also
+            without `b_runs`.
 
     """
     permuted_m = a.shape[0]
@@ -357,13 +361,14 @@ def fc2(
     dims = (permuted_m, n, k, num_experts, num_tokens, topk, *direct_args)
     stream = current_cu_stream()
 
-    b_runs_k_tiles = k // 128 if b_runs else 0
+    resident_b_k_tiles = k // 128 if b_runs or resident_b else 0
     key = (
         topk,
         mac,
         direct_write_home_rank is not None,
         evict_first_b,
-        b_runs_k_tiles,
+        resident_b_k_tiles,
+        b_runs,
         register_reduce,
     )
     compiled = _fc2_cache.get(key)
@@ -375,7 +380,8 @@ def fc2(
             cluster_shape_mn=_FC2_CLUSTER_MN,
             direct_write_home_rank=direct_write_home_rank is not None,
             evict_first_b=evict_first_b,
-            b_runs_k_tiles=b_runs_k_tiles,
+            resident_b_k_tiles=resident_b_k_tiles,
+            b_runs=b_runs,
             register_reduce=register_reduce,
         )
         compiled = _fc2_cache[key] = cute.compile(

@@ -91,18 +91,23 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         cluster_shape_mn: tuple[int, int],
         direct_write_home_rank: bool = False,
         evict_first_b: bool = False,
-        b_runs_k_tiles: int = 0,
+        resident_b_k_tiles: int = 0,
+        b_runs: bool = False,
         register_reduce: bool = False,
     ):
         self.sf_vec_size = sf_vec_size
-        # > 0 (K // 128): each cluster takes a contiguous range of M tiles for
-        # each N tile pair in turn (all clusters add into the columns of one
-        # pair at a time), and B gets its own pipeline of one stage per K tile
-        # (A gets the rest of the smem), loaded by a tile with B flag bit 0
-        # (the first of a run of one expert's tiles) and released by one with
-        # bit 1 (the last), so consecutive M tiles of an expert keep their B
-        # tile in smem.
-        self.b_runs_k_tiles = b_runs_k_tiles
+        # > 0 (K // 128): B has its own pipeline of that many stages (one
+        # per K tile, A gets the rest of the smem), loaded by a tile with
+        # flag bit 0 and released by one with bit 1; the strided schedule
+        # sets both on every tile.
+        self.resident_b_k_tiles = resident_b_k_tiles
+        # Each cluster takes a contiguous range of M tiles for each N tile
+        # pair in turn (all clusters add into the columns of one pair at a
+        # time); a tile's B flag bit 0 marks the first of a run of one
+        # expert's tiles, bit 1 the last, so consecutive M tiles of an expert
+        # keep their B tile in smem.
+        self.b_runs = b_runs
+        assert resident_b_k_tiles or not b_runs
         # qwen4_mega_moe: a token row with a single local expert needs no
         # pre-sum, so its tiles are bulk-copied straight into the home rank's
         # combine slot (dst_base[src] + t * row_bytes) instead of reduced into
@@ -288,7 +293,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.final_scale_dtype,
             self.num_smem_capacity,
             self.occupancy,
-            self.b_runs_k_tiles,
+            self.resident_b_k_tiles,
         )
 
         # Compute A/B/C/Scale shared memory layout
@@ -505,7 +510,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
         self.num_b_load_bytes = (b_copy_size + sfb_copy_size) * atom_thr_size
         self.num_tma_load_bytes = (a_copy_size + sfa_copy_size) * atom_thr_size
-        if cutlass.const_expr(not self.b_runs_k_tiles):
+        if cutlass.const_expr(not self.resident_b_k_tiles):
             self.num_tma_load_bytes += self.num_b_load_bytes
 
         self.tile_sched_params, grid = self._compute_grid(
@@ -771,7 +776,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         )
         # B shares the A stages, or has one stage per K tile, own to each CTA
         b_pipeline = ab_pipeline
-        if cutlass.const_expr(self.b_runs_k_tiles):
+        if cutlass.const_expr(self.resident_b_k_tiles):
             b_pipeline = pipeline.PipelineTmaUmma.create(
                 barrier_storage=storage.b_mbar_ptr.data_ptr(),
                 num_stages=self.num_b_stage,
@@ -1013,7 +1018,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             // (self.mma_tiler[1] * self.cluster_shape_mn[1])
         )
         if warp_idx == self.sched_warp_id:
-            if cutlass.const_expr(self.b_runs_k_tiles):
+            if cutlass.const_expr(self.b_runs):
                 lo, hi = self._run_range(num_non_exiting_tiles[0], 0, n_pairs)
                 if lo < hi:
                     self._prefetch_b(
@@ -1054,12 +1059,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # b_runs: N tile pair run_j, its M tiles [run_lo, run_hi), next run_m
         run_j, run_m = cutlass.Int32(0), cutlass.Int32(0)
         run_lo, run_hi = cutlass.Int32(0), cutlass.Int32(0)
-        if cutlass.const_expr(self.b_runs_k_tiles):
+        if cutlass.const_expr(self.b_runs):
             # the static scheduler below emits nothing
             is_continue = cutlass.Boolean(0)
 
         if warp_idx == self.sched_warp_id:
-            if cutlass.const_expr(self.b_runs_k_tiles):
+            if cutlass.const_expr(self.b_runs):
                 run_lo, run_hi = self._run_range(num_valid_tiles, run_j, n_pairs)
                 run_m = run_lo
                 if run_m < run_hi:
@@ -1123,7 +1128,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             # Persistent tile scheduling loop, starting after the pre-emitted
             # first tile.
             #
-            if cutlass.const_expr(self.b_runs_k_tiles):
+            if cutlass.const_expr(self.b_runs):
                 while run_j < n_pairs:
                     if run_m == run_hi:
                         run_j += 1
@@ -1280,7 +1285,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         tBgSFB_k,
                         sfb_full_mcast_mask,
                     )
-                    if cutlass.const_expr(self.b_runs_k_tiles):
+                    if cutlass.const_expr(self.resident_b_k_tiles):
                         # a run's first tile loads B into the B stage of K tile
                         if tile_info[5] & 1 == 1:
                             b_pipeline.producer_acquire(b_producer_state)
@@ -1305,7 +1310,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         tma_bar_ptr=tma_bar,
                         mcast_mask=a_full_mcast_mask,
                     )
-                    if cutlass.const_expr(not self.b_runs_k_tiles):
+                    if cutlass.const_expr(not self.resident_b_k_tiles):
                         self._load_b(
                             *b_copy,
                             sB.iterator.toint() + ab_producer_state.index * b_stage,
@@ -1349,7 +1354,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             # Wait A/B buffer empty
             #
             ab_pipeline.producer_tail(ab_producer_state)
-            if cutlass.const_expr(self.b_runs_k_tiles):
+            if cutlass.const_expr(self.resident_b_k_tiles):
                 b_pipeline.producer_tail(b_producer_state)
 
         #
@@ -1413,7 +1418,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             ab_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.num_ab_stage
             )
-            # b_runs: B stages waited for by a tile with B flag bit 0 and
+            # resident B: stages waited for by a tile with B flag bit 0 and
             # released by one with bit 1
             b_wait_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.num_b_stage
@@ -1475,7 +1480,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     # Conditionally wait for AB buffer full
                     ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
                     b_stage = ab_consumer_state.index
-                    if cutlass.const_expr(self.b_runs_k_tiles):
+                    if cutlass.const_expr(self.resident_b_k_tiles):
                         b_stage = k_tile
                         if tile_info[5] & 1 == 1:
                             b_pipeline.consumer_wait(b_wait_state)
@@ -1539,7 +1544,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
                     # Async arrive AB buffer empty
                     ab_pipeline.consumer_release(ab_consumer_state)
-                    if cutlass.const_expr(self.b_runs_k_tiles):
+                    if cutlass.const_expr(self.resident_b_k_tiles):
                         if tile_info[5] & 2 == 2:
                             b_pipeline.consumer_release(b_release_state)
                             b_release_state.advance()
@@ -2167,7 +2172,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         final_scale_dtype: type[cutlass.Numeric],
         num_smem_capacity: int,
         occupancy: int,
-        b_runs_k_tiles: int,
+        resident_b_k_tiles: int,
     ) -> tuple[int, int, int, int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
@@ -2185,8 +2190,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 scales.
             num_smem_capacity (int): Total available shared memory capacity in bytes.
             occupancy (int): Target number of CTAs per SM (occupancy).
-            b_runs_k_tiles (int): B stages of the B runs (0: B shares the A
-                stages).
+            resident_b_k_tiles (int): B stages of the resident B (0: B shares
+                the A stages).
 
         Returns:
             tuple[int, int, int, int, int, int]: The number of ACC, A (and B),
@@ -2266,8 +2271,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         free_bytes = num_smem_capacity // occupancy - (
             mbar_helpers_bytes + c_bytes + meta_smem_bytes
         )
-        if b_runs_k_tiles:
-            num_b_stage = b_runs_k_tiles
+        if resident_b_k_tiles:
+            num_b_stage = resident_b_k_tiles
             num_ab_stage = (
                 free_bytes - num_b_stage * b_bytes_per_stage
             ) // a_bytes_per_stage
