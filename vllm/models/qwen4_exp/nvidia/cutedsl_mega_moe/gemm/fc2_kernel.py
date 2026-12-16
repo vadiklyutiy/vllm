@@ -705,6 +705,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         rows_per_src: cutlass.Int32,
         pf_b: cutlass.Int64,
         pf_sfb: cutlass.Int64,
+        epoch_addr: cutlass.Int64,
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1842,6 +1843,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         if cutlass.const_expr(self.direct_write_home_rank):
             # the home ranks read the direct writes once FC2 is complete
             cute.arch.cp_async_bulk_wait_group(0)
+        # qwen4_mega_moe, one GPU: no Combine follows; CTA 0 advances the
+        # epoch (the next kernels read it after their grid dependency wait).
+        if epoch_addr != 0:  # noqa: SIM102
+            if bidx + bidy + bidz + tidx == 0:
+                ptx.st_b64(epoch_addr, ptx.ld_volatile_b64(epoch_addr) + 1)
 
     @cute.jit
     def _put_tile_info(self, sInfo, index, fields):
@@ -2354,6 +2360,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         rows_per_src: cutlass.Int32,
         pf_b: cutlass.Int64,
         pf_sfb: cutlass.Int64,
+        epoch_addr: cutlass.Int64,
         tile_size: cutlass.Constexpr,
         scaling_vector_size: cutlass.Constexpr,
         max_active_clusters: cutlass.Constexpr,
@@ -2428,5 +2435,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 rows_per_src,
                 pf_b,
                 pf_sfb,
+                epoch_addr,
             ),
         )
