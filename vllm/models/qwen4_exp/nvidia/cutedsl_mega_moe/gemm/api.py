@@ -308,7 +308,8 @@ def fc2(
             tile).
         register_reduce: Reduce the rows with 16 B bf16x2 atomics from
             registers instead of a bulk reduce per row (not with
-            `direct_write_home_rank`).
+            `direct_write_home_rank`); with `b_runs`, the row atomics add L2
+            evict-last and A loads evict-first.
         epoch: If nonzero, the address of an int32 that the first CTA
             increments at its end.
         resident_b: B gets its own pipeline of one stage per K tile also

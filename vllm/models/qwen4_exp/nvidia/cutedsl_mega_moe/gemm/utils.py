@@ -81,6 +81,24 @@ def blk_reduce_bf16(dst_gemm, src_smem, size, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def red_add_bf16x2_v4(dst, a, b, c, d, policy, loc=None, ip=None):
+    """16 B bf16x2 atomic add of the words `a`..`d` at global `dst` with the
+    L2 cache `policy`."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(dst).ir_value()]
+        + [cutlass.Int32(x).ir_value() for x in (a, b, c, d)]
+        + [cutlass.Int64(policy).ir_value()],
+        "red.relaxed.gpu.global.add.L2::cache_hint.noftz.v4.bf16x2"
+        " [$0], {$1, $2, $3, $4}, $5;",
+        "l,r,r,r,r,l,~{memory}",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
 _PREFETCH_CHUNK = 64 * 1024
 
 

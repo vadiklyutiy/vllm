@@ -60,13 +60,12 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-from cutlass._mlir import ir
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from vllm.cute_utils import EVICT_FIRST
+from vllm.cute_utils import EVICT_FIRST, EVICT_LAST, EVICT_NORMAL
 
 from .. import ptx, umma
-from .utils import blk_reduce_bf16, prefetch_b_tile
+from .utils import blk_reduce_bf16, prefetch_b_tile, red_add_bf16x2_v4
 
 # FlashInfer monkey-patches the tile scheduler here for nvidia-cutlass-dsl < 4.4
 # (no cutlass.__version__); the vendored copy requires a newer DSL instead.
@@ -118,6 +117,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # next tile must wait out before reusing the staging smem.
         self.register_reduce = register_reduce
         assert not (register_reduce and direct_write_home_rank)
+        # With the B runs and the register reduce (one GPU), the output rows
+        # and A (FC1's output) exceed L2: the row atomics add evict-last, A
+        # loads evict-first.
+        self.evict_last = b_runs and register_reduce
         # B (weight) tiles are read once per call: load them evict-first.
         self.evict_first_b = evict_first_b
         self.acc_dtype = cutlass.Float32
@@ -1303,12 +1306,16 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     )
 
                     # TMA load A/B
+                    a_policy = (
+                        EVICT_FIRST if cutlass.const_expr(self.evict_last) else None
+                    )
                     cute.copy(
                         tma_atom_a,
                         tAgA_k,
                         tAsA_pipe,
                         tma_bar_ptr=tma_bar,
                         mcast_mask=a_full_mcast_mask,
+                        cache_policy=a_policy,
                     )
                     if cutlass.const_expr(not self.resident_b_k_tiles):
                         self._load_b(
@@ -1323,6 +1330,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         tAsSFA_pipe,
                         tma_bar_ptr=tma_bar,
                         mcast_mask=sfa_full_mcast_mask,
+                        cache_policy=a_policy,
                     )
 
                     # Peek (try_wait) AB buffer empty for k_tile = prefetch_k_tile_cnt +
@@ -1952,26 +1960,19 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         lane = epi_tidx % self.threads_per_warp
         nw = len(self.epilog_warp_id)
         coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
-        v4 = ir.VectorType.get([4], cutlass.Int32.mlir_type)
+        policy = EVICT_LAST if cutlass.const_expr(self.evict_last) else EVICT_NORMAL
         r = warp
         while r < self.cta_tile_shape_mnk[0]:
             if tile_m_start + r < tile_info[4]:
                 token = sMetaTokenIdx[(r, meta_index)]
-                x = cute.arch.load(
-                    ptx.sptr(sC[r, None, 0].iterator.toint() + lane * 16, align=16),
-                    v4,
-                )
                 dst = (
                     out.iterator.toint()
                     + (cutlass.Int64(token) * out.shape[1] + coord_n + lane * 8) * 2
                 )
-                cute.arch.red(
-                    ptx.gptr(dst, align=16),
-                    x,
-                    op="add",
-                    dtype="bf16x2",
-                    sem="relaxed",
-                    scope="gpu",
+                red_add_bf16x2_v4(
+                    dst,
+                    *ptx.lds_v4(sC[r, None, 0].iterator.toint() + lane * 16),
+                    policy,
                 )
             r += nw
         self.epilog_sync_barrier.arrive_and_wait()
