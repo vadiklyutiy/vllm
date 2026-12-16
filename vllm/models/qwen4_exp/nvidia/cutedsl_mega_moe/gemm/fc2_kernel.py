@@ -131,9 +131,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # before reusing the staging smem.
         self.register_reduce = register_reduce
         assert not (register_reduce and direct_write_home_rank)
-        # With the B runs and the register reduce (one GPU), the output rows
-        # and A (FC1's output) exceed L2: the row atomics add evict-last, A
-        # loads evict-first.
+        # With the B runs and the register reduce (one GPU), A (FC1's output,
+        # read once per N tile pair) and the row atomics load and add
+        # evict-last: both exceed L2 for these large batches.
         self.evict_last = b_runs and register_reduce
         # B (weight) tiles are read once per call: load them evict-first.
         self.evict_first_b = evict_first_b
@@ -1382,7 +1382,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
                     # TMA load A/B
                     a_policy = (
-                        EVICT_FIRST if cutlass.const_expr(self.evict_last) else None
+                        EVICT_LAST if cutlass.const_expr(self.evict_last) else None
                     )
                     if cutlass.const_expr(self.trim_a):
                         if a_skip > 0:
