@@ -128,7 +128,8 @@ class DispatchSort:
         )
         # To sort, an extra warp per CTA counts its share of this rank's pairs
         # per expert while the others push (into send_hist); the last one
-        # forwards each rank its slice (rhist) before the signal. The tile
+        # forwards each rank its slice (rhist) before the signal (one GPU:
+        # see `own_sort`). The tile
         # tables are then written right after the exchange, before the routing
         # is scanned, the expert segments need no grid barrier, and
         # tables_ready tells FC1 when its first tiles' experts are known. Every
@@ -153,6 +154,15 @@ class DispatchSort:
         self.early_routing = geo.num_ranks == 1 and not (
             sort or lamport_rows or stream_group
         )
+        # One GPU, sorting: each CTA counts the pairs of the tokens it pushes
+        # per expert in smem, takes its range of each expert's segment from
+        # rhist before the signal and lists its own pairs after the exchange.
+        self.own_sort = sort and geo.num_ranks == 1
+        assert not (self.own_sort and (direct_write_home_rank or stream_group))
+        if self.own_sort:
+            # twice the warps (with half the stages: same smem) hide more of
+            # the token loop's latencies
+            self.WARPS, self.STAGES = 2 * self.WARPS, self.STAGES // 2
         # > 0: streaming dispatch with groups of this many local experts. Only
         # routing is exchanged here; every token row goes to this rank's own
         # slab and into the push list of each remote destination, ordered by
@@ -168,7 +178,7 @@ class DispatchSort:
         self.epl = geo.sort_experts // 32
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
-        self.threads = (self.WARPS + int(sort)) * 32
+        self.threads = (self.WARPS + int(sort and not self.own_sort)) * 32
         # per-expert loops over the sort tables (several experts per thread
         # on EP1)
         self.expert_passes = (geo.sort_experts + self.threads - 1) // self.threads
@@ -240,6 +250,9 @@ class DispatchSort:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         warp = tidx // 32
+        if cutlass.const_expr(self.geo.num_ranks == 1):
+            # uniform to the compiler (own_sort's 16 warps)
+            warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = tidx % 32
 
         alloc = cutlass.utils.SmemAllocator()
@@ -264,7 +277,7 @@ class DispatchSort:
         ).toint()
         s_sstart = s_seg + self.geo.max_segs * 4
         s_send = s_seg
-        if cutlass.const_expr(self.sort):
+        if cutlass.const_expr(self.sort and not self.own_sort):
             s_send = alloc.allocate_array(Int32, NUM_EXPERTS, byte_alignment=16).toint()
 
         if cutlass.const_expr(self.pdl):
@@ -288,15 +301,15 @@ class DispatchSort:
             ptx.sts_b32(s_seg + i * 4, 0)
             i += self.threads
         # routed pairs are counted per expert in the token loop
-        count = self.routes and self.sort
+        count = self.routes and self.sort and not self.own_sort
         if cutlass.const_expr(count):
             i = tidx
             while i < NUM_EXPERTS:
                 ptx.sts_b32(s_send + i * 4, 0)
                 i += self.threads
-        if cutlass.const_expr(self.stream_group > 0 or count):
-            # every warp counts its tokens into s_seg / s_send from its first
-            # token on
+        if cutlass.const_expr(self.stream_group > 0 or count or self.own_sort):
+            # every warp counts its tokens into s_seg / s_send / s_hist from
+            # its first token on
             cute.arch.barrier()
 
         # ------------------------------------------------------------------
@@ -330,7 +343,15 @@ class DispatchSort:
                 t += self.num_ctas * self.WARPS
         slot = Int32(0)
         t = rows_cta * self.WARPS + warp
-        if cutlass.const_expr(self.sort):
+        t_end = m
+        t_step = self.num_ctas * self.WARPS
+        if cutlass.const_expr(self.own_sort):
+            # a chunk of consecutive tokens per CTA
+            own = (m + G - 1) // G
+            t = bidx * own + warp
+            t_end = cutlass.min(bidx * own + own, m)
+            t_step = self.WARPS
+        if cutlass.const_expr(self.sort and not self.own_sort):
             if warp == self.WARPS:
                 if cutlass.const_expr(not self.routes):
                     self._send_counts(ids, m, lws, pb, rank, s_send, rh_o)
@@ -339,9 +360,9 @@ class DispatchSort:
         if cutlass.const_expr(routes):
             # the next token's logits load during this token
             ahead = cute.make_rmem_tensor(LOGIT_WORDS, Int32)
-            if t < m:
+            if t < t_end:
                 _fill(ahead, self._logits(ids, t, lane))
-        while t < m:
+        while t < t_end:
             my_id = Int32(-1)
             my_w = Int32(0)
             if cutlass.const_expr(not (self.routes or self.early_routing)):
@@ -356,9 +377,8 @@ class DispatchSort:
                 raw.append(ptx_mem.ld_global_v4(src + b * 32 + 16))
             if cutlass.const_expr(routes):
                 words = [ahead[j] for j in range(LOGIT_WORDS)]
-                nxt = t + self.num_ctas * self.WARPS
-                if nxt < m:
-                    _fill(ahead, self._logits(ids, nxt, lane))
+                if t + t_step < t_end:
+                    _fill(ahead, self._logits(ids, t + t_step, lane))
             if cutlass.const_expr(self.geo.num_ranks == 1):
                 # One GPU: TcGemm / FC2 sum the routed rows straight into the
                 # output; the exchange signal orders this before them.
@@ -371,6 +391,9 @@ class DispatchSort:
                 if cutlass.const_expr(count):
                     if my_id >= 0:
                         ptx.atom_add_shared(s_send + my_id * 4, 1)
+            if cutlass.const_expr(self.own_sort):
+                if lane < TOPK and my_id >= 0:
+                    ptx.atom_add_shared(s_hist + my_id * 4, 1)
             if cutlass.const_expr(self.shared_gate):
                 g = _gate(raw, wg, lane)
                 if lane == 0:
@@ -428,7 +451,7 @@ class DispatchSort:
                             _push_token(pb[d], sl, tok, s_row)
                 cute.arch.cp_async_bulk_commit_group()
             slot = (slot + 1) % self.STAGES
-            t += self.num_ctas * self.WARPS
+            t += t_step
 
         if lane == 0:
             cute.arch.cp_async_bulk_wait_group(0)
@@ -442,6 +465,8 @@ class DispatchSort:
             if warp == self.WARPS:
                 self._forward_counts(lws, pb, rank, s_send, rh_o)
             cute.arch.barrier()
+        if cutlass.const_expr(self.own_sort):
+            self._take_ranges(local + rh_o, s_hist, s_base)
         if cutlass.const_expr(self.stream_group > 0):
             i = tidx
             while i < self.num_segs:
@@ -496,6 +521,9 @@ class DispatchSort:
             es.append(es[-1] + ms[q] * SLOTS)
         total = es.pop()
         chunk = (total + G - 1) // G * Int32(self.sort)
+        if cutlass.const_expr(self.own_sort):
+            # the pairs of this CTA's tokens
+            chunk = (m + G - 1) // G * SLOTS
         lo = bidx * chunk
         hi = lo + chunk
         if hi > total:
@@ -576,13 +604,13 @@ class DispatchSort:
                         ptx.st_b32(lws + ll.tile_expert + (ts + k) * 4, e)
                         ptx.st_b32(lws + ll.tile_limit + (ts + k) * 4, lim)
                         k += 1
-            self._clear_other_parity(lws, par)
+            self._clear_other_parity(lws, par, local)
             if cutlass.const_expr(self.sort):
                 cute.arch.barrier()
                 if tidx == 0:
                     cute.arch.fence_acq_rel_gpu()
                     ptx.st_relaxed_sys(lws + ll.tables_ready, ep + 1)
-        if cutlass.const_expr(self.sort):
+        if cutlass.const_expr(self.sort and not self.own_sort):
             self._count_local(lo, hi, es, local + ids_o, lo_e, s_hist, s_base, counts)
         if cutlass.const_expr(self.stream_group > 0):
             # FC1 still issues (predicated-off) scale loads for a tile's padding
@@ -629,9 +657,26 @@ class DispatchSort:
             self._scatter_push_list(lws, m, par, s_sstart)
 
     @cute.jit
-    def _clear_other_parity(self, lws, par):
+    def _take_ranges(self, rhist, s_hist, s_base):
+        """`own_sort`, after the token loop: this CTA's range of each expert's
+        segment (its base into s_base); rhist ends up with the totals."""
+        tidx, _, _ = cute.arch.thread_idx()
+        for p in cutlass.range_constexpr(self.expert_passes):
+            e = tidx + p * self.threads
+            if e < self.geo.sort_experts:
+                h = ptx.lds_b32(s_hist + e * 4)
+                if h > 0:
+                    b0 = cute.arch.atomic_add(
+                        ptx.gptr(rhist + e * 4), h, sem="relaxed", scope="gpu"
+                    )
+                    ptx.sts_b32(s_base + e * 4, b0)
+        cute.arch.barrier()
+
+    @cute.jit
+    def _clear_other_parity(self, lws, par, local):
         """CTA 0: the counts and push segments of the other parity are free:
-        clear them for the next call."""
+        clear them for the next call (one GPU: also rhist, which the CTAs
+        count into)."""
         ll = self.ll
         tidx, _, _ = cute.arch.thread_idx()
         for p in cutlass.range_constexpr(self.expert_passes):
@@ -641,6 +686,10 @@ class DispatchSort:
                     lws + ll.counts + (1 - par) * self.geo.sort_experts * 4 + e * 4,
                     0,
                 )
+                if cutlass.const_expr(self.geo.num_ranks == 1):
+                    if e < self.geo.local_experts:
+                        rh = self.sl.rhist + (1 - par) * RHIST_SET
+                        ptx.st_b32(local + rh + e * 4, 0)
         i = tidx
         while i < self.geo.max_segs:
             ptx.st_b32(lws + ll.seg_cnt + ((1 - par) * self.geo.max_segs + i) * 4, 0)
@@ -758,7 +807,7 @@ class DispatchSort:
                 for q in cutlass.range_constexpr(nr):
                     ptx.st_b32(local + sl.call_m + q * 4, L)
                 ptx.st_b32(local + sl.call_m + nr * 4, par)
-            self._clear_other_parity(lws, par)
+            self._clear_other_parity(lws, par, local)
 
     @cute.jit
     def _push_landing(self, base, row, lane, vs):
@@ -930,16 +979,14 @@ class DispatchSort:
                     ptx.atom_add_shared(s_hist + les[u] * 4, 1)
             i += 4 * T
         cute.arch.barrier()
-        for p in cutlass.range_constexpr(self.expert_passes):
-            e = tidx + p * T
-            if e < self.geo.sort_experts:
-                h = ptx.lds_b32(s_hist + e * 4)
-                b0 = Int32(0)
-                if h > 0:
-                    b0 = cute.arch.atomic_add(
-                        ptx.gptr(counts + e * 4), h, sem="relaxed", scope="gpu"
-                    )
-                ptx.sts_b32(s_base + e * 4, b0)
+        if tidx < self.geo.sort_experts:
+            h = ptx.lds_b32(s_hist + tidx * 4)
+            b0 = Int32(0)
+            if h > 0:
+                b0 = cute.arch.atomic_add(
+                    ptx.gptr(counts + tidx * 4), h, sem="relaxed", scope="gpu"
+                )
+            ptx.sts_b32(s_base + tidx * 4, b0)
         cute.arch.barrier()
 
     @cute.jit
