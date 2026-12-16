@@ -636,6 +636,10 @@ class DispatchSort:
         i = lo + tidx
         while i < hi:
             raw = [self._raw_id(i + u * T, hi, es, local + ids_o) for u in range(4)]
+            wts = raw
+            if cutlass.const_expr(self.own_sort):
+                # FC2 reads the router weights in perm order
+                wts = [self._raw_id(i + u * T, hi, es, local + sl.w) for u in range(4)]
             les = [local_of(x, lo_e, self.geo.local_experts) for x in raw]
             for u in cutlass.range_constexpr(4):
                 le = les[u]
@@ -647,6 +651,8 @@ class DispatchSort:
                     )
                     ex = self._expanded(i + u * T, es)
                     ptx.st_b32(lws + ll.perm + Int64(pos) * 4, ex)
+                    if cutlass.const_expr(self.own_sort):
+                        ptx.st_b32(lws + ll.wperm + Int64(pos) * 4, wts[u])
                     if cutlass.const_expr(self.direct_write_home_rank):
                         row = Int64(ex // SLOTS)
                         cute.arch.red(
