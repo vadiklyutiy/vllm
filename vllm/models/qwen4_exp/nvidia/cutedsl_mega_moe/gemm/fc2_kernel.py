@@ -60,6 +60,7 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
+from cutlass._mlir import ir
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from vllm.cute_utils import EVICT_FIRST
@@ -91,6 +92,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         direct_write_home_rank: bool = False,
         evict_first_b: bool = False,
         b_runs_k_tiles: int = 0,
+        register_reduce: bool = False,
     ):
         self.sf_vec_size = sf_vec_size
         # > 0 (K // 128): each cluster takes a contiguous range of M tiles for
@@ -106,6 +108,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # combine slot (dst_base[src] + t * row_bytes) instead of reduced into
         # `out`. rlocal[row] holds the row's local expert count.
         self.direct_write_home_rank = direct_write_home_rank
+        # Each epilogue warp reads whole tile rows back from smem and reduces
+        # them with 16 B atomics, instead of a bulk reduce per row that the
+        # next tile must wait out before reusing the staging smem.
+        self.register_reduce = register_reduce
+        assert not (register_reduce and direct_write_home_rank)
         # B (weight) tiles are read once per call: load them evict-first.
         self.evict_first_b = evict_first_b
         self.acc_dtype = cutlass.Float32
@@ -1776,85 +1783,35 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                             tRS_sC[(None, None, real_subtile_idx, None)],
                         )
 
-                # Make all R2S smem writes visible to the async bulk-reduce proxy.
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
-                is_partial_tile = (
-                    tile_info[4] < tile_m_start + self.cta_tile_shape_mnk[0]
-                )
-
-                if is_partial_tile:
-                    self.epilog_sync_barrier.arrive_and_wait()
-
-                # Atomically reduce into token rows (or copy to the home rank).
-                reduce_row = epi_tidx
-                if is_partial_tile:
-                    reduce_row = (epi_tidx % self.threads_per_warp) * len(
-                        self.epilog_warp_id
-                    ) + (epi_tidx // self.threads_per_warp)
-                reduce_permuted_row = tile_m_start + reduce_row
-                is_valid_reduce_row = reduce_permuted_row < tile_info[4]
-                if is_valid_reduce_row:
-                    coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
-                    valid_columns = cutlass.min(
-                        cutlass.Int64(out.shape[1]) - coord_n,
-                        cutlass.Int64(self.cta_tile_shape_mnk[1]),
+                if cutlass.const_expr(self.register_reduce):
+                    self._reduce_rows(
+                        sC,
+                        out,
+                        sMetaTokenIdx,
+                        meta_consumer_state.index,
+                        tile_m_start,
+                        tile_info,
+                        epi_tidx,
                     )
-                    if valid_columns > 0:
-                        reduce_token_idx = sMetaTokenIdx[
-                            (reduce_row, meta_consumer_state.index)
-                        ]
-                        direct = cutlass.Int32(0)
-                        if cutlass.const_expr(self.direct_write_home_rank):
-                            direct = (reduce_token_idx >> 30) & 1
-                            reduce_token_idx = reduce_token_idx & ((1 << 30) - 1)
-                        scatter_out_offset = cute.domain_offset(
-                            (reduce_token_idx, coord_n, 0), out
-                        )
-                        valid_copy_size = cutlass.Int32(
-                            valid_columns * (self.out_dtype.width // 8)
-                        )
-                        # `fc2` requires N % 128 == 0, so each output row ends
-                        # on a 16-byte boundary, matching the bulk-copy
-                        # instruction's size and address requirements.
-                        if direct != 0:
-                            src_rank = reduce_token_idx // rows_per_src
-                            t_in_src = reduce_token_idx - src_rank * rows_per_src
-                            base = dst_base0
-                            if src_rank == 1:
-                                base = dst_base1
-                            if src_rank == 2:
-                                base = dst_base2
-                            if src_rank == 3:
-                                base = dst_base3
-                            if src_rank == 4:
-                                base = dst_base4
-                            if src_rank == 5:
-                                base = dst_base5
-                            if src_rank == 6:
-                                base = dst_base6
-                            if src_rank == 7:
-                                base = dst_base7
-                            row_bytes = cutlass.Int64(out.shape[1]) * 2
-                            ptx.bulk_s2g(
-                                base
-                                + cutlass.Int64(t_in_src) * row_bytes
-                                + cutlass.Int64(coord_n) * 2,
-                                sC[reduce_row, None, 0].iterator.toint(),
-                                valid_copy_size,
-                            )
-                        else:
-                            blk_reduce_bf16(
-                                scatter_out_offset,
-                                sC[reduce_row, None, 0],
-                                valid_copy_size,
-                            )
-
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0, read=True)
-                self.epilog_sync_barrier.arrive_and_wait()
+                else:
+                    self._bulk_reduce_rows(
+                        sC,
+                        out,
+                        sMetaTokenIdx,
+                        meta_consumer_state.index,
+                        tile_m_start,
+                        tile_info,
+                        epi_tidx,
+                        rows_per_src,
+                        dst_base0,
+                        dst_base1,
+                        dst_base2,
+                        dst_base3,
+                        dst_base4,
+                        dst_base5,
+                        dst_base6,
+                        dst_base7,
+                    )
 
                 # Release the prefetched metadata slot for this tile.
                 meta_pipeline.consumer_release(meta_consumer_state)
@@ -1972,6 +1929,140 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 cutlass.Int32(first) | (cutlass.Int32(last) << 1),
             ),
         )
+
+    def _reduce_rows(
+        self, sC, out, sMetaTokenIdx, meta_index, tile_m_start, tile_info, epi_tidx
+    ):
+        """Epilogue warps: the tile's valid rows (in smem `sC`) into their
+        token rows of `out`, one row per warp step: 32 lanes x 16 B (the 256
+        bf16 columns) with bf16x2 atomics."""
+        self.epilog_sync_barrier.arrive_and_wait()
+        warp = epi_tidx // self.threads_per_warp
+        lane = epi_tidx % self.threads_per_warp
+        nw = len(self.epilog_warp_id)
+        coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
+        v4 = ir.VectorType.get([4], cutlass.Int32.mlir_type)
+        r = warp
+        while r < self.cta_tile_shape_mnk[0]:
+            if tile_m_start + r < tile_info[4]:
+                token = sMetaTokenIdx[(r, meta_index)]
+                x = cute.arch.load(
+                    ptx.sptr(sC[r, None, 0].iterator.toint() + lane * 16, align=16),
+                    v4,
+                )
+                dst = (
+                    out.iterator.toint()
+                    + (cutlass.Int64(token) * out.shape[1] + coord_n + lane * 8) * 2
+                )
+                cute.arch.red(
+                    ptx.gptr(dst, align=16),
+                    x,
+                    op="add",
+                    dtype="bf16x2",
+                    sem="relaxed",
+                    scope="gpu",
+                )
+            r += nw
+        self.epilog_sync_barrier.arrive_and_wait()
+
+    @cute.jit
+    def _bulk_reduce_rows(
+        self,
+        sC,
+        out,
+        sMetaTokenIdx,
+        meta_index,
+        tile_m_start,
+        tile_info,
+        epi_tidx,
+        rows_per_src,
+        dst_base0,
+        dst_base1,
+        dst_base2,
+        dst_base3,
+        dst_base4,
+        dst_base5,
+        dst_base6,
+        dst_base7,
+    ):
+        """Epilogue warps: each valid row of the tile (in smem `sC`) with a
+        bulk reduce into its token row of `out` (or a bulk copy to its home
+        rank's combine slot); waits until the reduces read `sC`."""
+        # Make all R2S smem writes visible to the async bulk-reduce proxy.
+        cute.arch.fence_proxy(
+            "async.shared",
+            space="cta",
+        )
+        is_partial_tile = tile_info[4] < tile_m_start + self.cta_tile_shape_mnk[0]
+
+        if is_partial_tile:
+            self.epilog_sync_barrier.arrive_and_wait()
+
+        # Atomically reduce into token rows (or copy to the home rank).
+        reduce_row = epi_tidx
+        if is_partial_tile:
+            reduce_row = (epi_tidx % self.threads_per_warp) * len(
+                self.epilog_warp_id
+            ) + (epi_tidx // self.threads_per_warp)
+        reduce_permuted_row = tile_m_start + reduce_row
+        is_valid_reduce_row = reduce_permuted_row < tile_info[4]
+        if is_valid_reduce_row:
+            coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
+            valid_columns = cutlass.min(
+                cutlass.Int64(out.shape[1]) - coord_n,
+                cutlass.Int64(self.cta_tile_shape_mnk[1]),
+            )
+            if valid_columns > 0:
+                reduce_token_idx = sMetaTokenIdx[(reduce_row, meta_index)]
+                direct = cutlass.Int32(0)
+                if cutlass.const_expr(self.direct_write_home_rank):
+                    direct = (reduce_token_idx >> 30) & 1
+                    reduce_token_idx = reduce_token_idx & ((1 << 30) - 1)
+                scatter_out_offset = cute.domain_offset(
+                    (reduce_token_idx, coord_n, 0), out
+                )
+                valid_copy_size = cutlass.Int32(
+                    valid_columns * (self.out_dtype.width // 8)
+                )
+                # `fc2` requires N % 128 == 0, so each output row ends
+                # on a 16-byte boundary, matching the bulk-copy
+                # instruction's size and address requirements.
+                if direct != 0:
+                    src_rank = reduce_token_idx // rows_per_src
+                    t_in_src = reduce_token_idx - src_rank * rows_per_src
+                    base = dst_base0
+                    if src_rank == 1:
+                        base = dst_base1
+                    if src_rank == 2:
+                        base = dst_base2
+                    if src_rank == 3:
+                        base = dst_base3
+                    if src_rank == 4:
+                        base = dst_base4
+                    if src_rank == 5:
+                        base = dst_base5
+                    if src_rank == 6:
+                        base = dst_base6
+                    if src_rank == 7:
+                        base = dst_base7
+                    row_bytes = cutlass.Int64(out.shape[1]) * 2
+                    ptx.bulk_s2g(
+                        base
+                        + cutlass.Int64(t_in_src) * row_bytes
+                        + cutlass.Int64(coord_n) * 2,
+                        sC[reduce_row, None, 0].iterator.toint(),
+                        valid_copy_size,
+                    )
+                else:
+                    blk_reduce_bf16(
+                        scatter_out_offset,
+                        sC[reduce_row, None, 0],
+                        valid_copy_size,
+                    )
+
+        cute.arch.cp_async_bulk_commit_group()
+        cute.arch.cp_async_bulk_wait_group(0, read=True)
+        self.epilog_sync_barrier.arrive_and_wait()
 
     def epilog_tmem_copy_and_partition(
         self,
