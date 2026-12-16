@@ -753,12 +753,12 @@ class TcGemm:
             )
         if cutlass.const_expr(self.geo.num_ranks == 1):  # noqa: SIM102
             # One GPU: no Combine follows; the last CTA advances the epoch.
-            if tidx == 0:
-                cute.arch.fence_acq_rel_gpu()
+            # No fences: the next kernels read it after their grid dependency
+            # wait.
+            if tidx == 0:  # noqa: SIM102
                 if _atom_inc(lws + self.ll.done) == self.G - 1:
                     ptx.st_b32(lws + self.ll.done, 0)
                     ep = _ldg(lws + self.ll.epoch, sem="relaxed", scope="gpu")
-                    cute.arch.fence_acq_rel_gpu()
                     ptx.st_b32(lws + self.ll.epoch, ep + 1)
         if cutlass.const_expr(self.early):
             # complete only after DispatchSort, as Combine's wait assumes
