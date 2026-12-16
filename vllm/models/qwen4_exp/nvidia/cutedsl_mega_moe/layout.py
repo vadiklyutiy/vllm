@@ -207,7 +207,8 @@ class SymmLayout:
     @property
     def rout_flag(self) -> int:
         # [num_ranks]: epoch + 1 once the source rank's routing rows landed
-        # (streaming dispatch; token rows follow per expert group)
+        # (streaming dispatch; token rows follow per expert group; one GPU
+        # with TcGemm's own tables: the rows follow)
         return self.meta + self._meta["rout_flag"]
 
     @property
@@ -305,9 +306,11 @@ class LocalLayout:
             ("tables_ready", 4, LINE),
             # [2][sort_experts], indexed by epoch parity
             ("counts", 2 * self.geo.sort_experts * 4, LINE),
-            # DispatchSort / Combine CTA arrivals
+            # DispatchSort / Combine CTA arrivals; DispatchSort's routing pass
+            # (one GPU, TcGemm's own tables)
             ("arrive0", 4, LINE),
             ("arrive1", 4, LINE),
+            ("arrive2", 4, LINE),
             # Combine work cursor (chunked row claims)
             ("push_head", 4, LINE),
             # chunked combine: reduce cursor, completed chunks, completed push
@@ -377,6 +380,10 @@ class LocalLayout:
     @property
     def arrive1(self) -> int:
         return self._off["arrive1"]
+
+    @property
+    def arrive2(self) -> int:
+        return self._off["arrive2"]
 
     @property
     def push_head(self) -> int:

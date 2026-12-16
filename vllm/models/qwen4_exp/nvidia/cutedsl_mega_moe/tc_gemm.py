@@ -368,6 +368,10 @@ class TcGemm:
         self.evict_first = evict_first
         self.lamport = lamport
         self.shared = shared
+        # one GPU: the tables wait for DispatchSort's routing pass only; the
+        # routed FC1 staging and the FC2 epilogues wait for the exchange
+        # (rows, gates, zeroed output rows)
+        self.early_routing = self.early and geo.num_ranks == 1 and not lamport
         assert not lamport or own_hint
         assert not shared or (geo.num_ranks == 1 and not lamport)
         self.sl = SymmLayout(cap, geo)
@@ -763,16 +767,25 @@ class TcGemm:
     @cute.jit
     def _wait_exchange(self, local, lws):
         """Thread q < num_ranks waits for source q's rows and routing
-        (as DispatchSort does), then the CTA syncs."""
+        (as DispatchSort does; with `early_routing` the routing only), then
+        the CTA syncs."""
         tidx, _, _ = cute.arch.thread_idx()
+        flags = self.sl.rout_flag if self.early_routing else self.sl.disp_cnt
         if tidx < self.geo.num_ranks:
             target = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") + 1
             wait_flag(
-                local + self.sl.disp_cnt + tidx * 4,
+                local + flags + tidx * 4,
                 target,
                 scope="gpu" if self.geo.num_ranks == 1 else "sys",
             )
         cute.arch.barrier()
+
+    @cute.jit
+    def _wait_rows(self, local, lws):
+        """`early_routing`, every thread of the calling warps: until the
+        exchange (the rows, gates and zeroed output rows are in place)."""
+        target = _ldg(lws + self.ll.epoch, sem="relaxed", scope="gpu") + 1
+        wait_flag(local + self.sl.disp_cnt, target, scope="gpu")
 
     @cute.jit
     def _tables(self, lws, base):
@@ -1230,6 +1243,8 @@ class TcGemm:
         na, n1, n2 = self._ranges(nu, nsv)
         # FC2 jobs, which read FC1 job flags
         readers = nu * FC2_JOBS + nsv * FC2S_JOBS
+        # `early_routing`: whether this warp waited for the rows
+        rows_in = Int32(0)
         done = Int32(0)
         while done == Int32(0):
             c = self._job(base, k)
@@ -1248,6 +1263,10 @@ class TcGemm:
                             q += 2
                         s += FC1S_STAGES
                 elif c < n1:
+                    if cutlass.const_expr(self.early_routing):  # noqa: SIM102
+                        if rows_in == 0:
+                            self._wait_rows(local, lws)
+                            rows_in = Int32(1)
                     _, start, cnt = self._info(base, (c - na) // FC1_JOBS)
                     row, ex = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
                     if cutlass.const_expr(self.lamport):
@@ -1425,6 +1444,9 @@ class TcGemm:
         tag = misc[_M_TAG]
         tl = misc[_M_TMEM] + ((warp * 32) << 16) + L.acc_col
         na, n1, n2 = self._ranges(nu, nsv)
+        # `early_routing`: whether this warp waited for the gates and the
+        # zeroed output rows
+        rows_in = Int32(0)
         done = Int32(0)
         while done == Int32(0):
             c = self._job(base, k)
@@ -1432,6 +1454,11 @@ class TcGemm:
             if c >= end:
                 done = Int32(1)
             else:
+                if cutlass.const_expr(self.early_routing):  # noqa: SIM102
+                    if c >= n1:  # noqa: SIM102
+                        if rows_in == 0:
+                            self._wait_rows(local, lws)
+                            rows_in = Int32(1)
                 if c < na:
                     if cutlass.const_expr(self.shared):
                         j = c // FC1_JOBS
