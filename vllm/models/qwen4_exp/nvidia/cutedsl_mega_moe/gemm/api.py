@@ -265,6 +265,7 @@ def fc2(
     evict_first_b: bool = False,
     b_runs: bool = False,
     register_reduce: bool = False,
+    epoch: int = 0,
 ) -> None:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -302,6 +303,8 @@ def fc2(
         register_reduce: Reduce the rows with 16 B bf16x2 atomics from
             registers instead of a bulk reduce per row (not with
             `direct_write_home_rank`).
+        epoch: If nonzero, the address of an int32 that the first CTA
+            increments at its end.
 
     """
     permuted_m = a.shape[0]
@@ -330,6 +333,7 @@ def fc2(
         cutlass.Int32(rows_per_src),
         cutlass.Int64(b.data_ptr()),
         cutlass.Int64(b_scale.data_ptr()),
+        cutlass.Int64(epoch),
     )
     ptrs = (
         make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),

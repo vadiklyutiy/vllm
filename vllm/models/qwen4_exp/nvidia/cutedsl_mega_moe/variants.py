@@ -38,7 +38,7 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     "SMALL_COMBINE": 112,
     # Combine claims rows from an atomic cursor instead of a fixed stride
     # (the chunked combine always does), so CTAs that push faster take more.
-    # The EP1 Combine (a copy) has neither.
+    # EP1 runs no Combine.
     "COMBINE_DYN_MIN": {1: OFF, 2: 1280, 4: 1024, 8: 192},
     # FC2 writes rows with a single local expert straight into the home
     # rank's combine slot (no acc row, no Combine push); this rules out the

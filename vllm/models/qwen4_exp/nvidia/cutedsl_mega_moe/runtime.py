@@ -3,11 +3,11 @@
 """Runtime of the Qwen4 MoE megakernel on one EP rank.
 
 Per call: `DispatchSort` -> FC1 (gather + SwiGLU + NVFP4) -> FC2 (+ routed
-pre-sum into `acc`) -> `Combine`; for small batches one `TcGemm` launch
-replaces FC1 and FC2. One `Qwen4MegaMoEWorkspace` per EP group holds every
-buffer and compiled kernel and is shared by all MoE layers; each layer only
-brings its weights. Launches never synchronize with the host and are
-CUDA-graph capturable.
+pre-sum into `acc`) -> `Combine` (not on one GPU); for small batches one
+`TcGemm` launch replaces FC1 and FC2. One `Qwen4MegaMoEWorkspace` per EP group
+holds every buffer and compiled kernel and is shared by all MoE layers; each
+layer only brings its weights. Launches never synchronize with the host and
+are CUDA-graph capturable.
 
 Which kernels a call runs is decided in `variants.py`.
 """
@@ -321,7 +321,9 @@ class Qwen4MegaMoEWorkspace:
 
     def _fc2(self, w: Qwen4MegaMoEWeights, v: Variants, acc: torch.Tensor) -> None:
         """FC2's CTAs L2-prefetch the weights of their first tile while FC1
-        finishes. It sums the routed rows into `acc`."""
+        finishes. It sums the routed rows into `acc` (one GPU: and advances
+        the epoch)."""
+        one_gpu = self.geo.num_ranks == 1
         gemm_api.fc2(
             a=self.inter,
             b=w.w2,
@@ -341,7 +343,8 @@ class Qwen4MegaMoEWorkspace:
             ),
             evict_first_b=v.evict_first,
             b_runs=v.fc2_b_runs,
-            register_reduce=self.geo.num_ranks == 1,
+            register_reduce=one_gpu,
+            epoch=self.lws.data_ptr() + self.ll.epoch if one_gpu else 0,
         )
 
     def _tc(
@@ -447,8 +450,7 @@ class Qwen4MegaMoEWorkspace:
         hs = hidden_states.contiguous()
         v = self.variants(hint)
         # One GPU: DispatchSort zeroes the output rows, TcGemm / FC2 sum the
-        # routed rows straight into them; after FC2 the Combine only advances
-        # the epoch, TcGemm advances it itself.
+        # routed rows straight into them and advance the epoch: no Combine.
         one_gpu = self.geo.num_ranks == 1
         acc = output[:m] if one_gpu else self.acc
         shared = w.shared if v.shared else None
@@ -485,14 +487,13 @@ class Qwen4MegaMoEWorkspace:
             self._tc(
                 w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0, acc, hs, shared
             )
-            if one_gpu:
-                # TcGemm advanced the epoch
-                return output
         else:
             self._fc1(w, v.stream, v.evict_first, v.pair, v.sfa_warp, v.early_trigger)
             self._fc2(w, v, acc)
+        if one_gpu:
+            return output
         comb = self._combine_kernel(
-            self._ctas(v.small_combine or one_gpu, v.few_ctas or one_gpu),
+            self._ctas(v.small_combine, v.few_ctas),
             dyn=v.dyn,
             direct_write_home_rank=v.direct,
             chunked=v.chunked,
