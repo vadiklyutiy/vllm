@@ -135,6 +135,10 @@ class Qwen4MegaMoEWorkspace:
         self.buf.zero_()
         self.buf[sl.lcomb :].fill_(255)
         self.buf[sl.lx :].fill_(DISPATCH_SENTINEL & 0xFF)
+        if geo.num_ranks == 1:
+            # armed routing words, both epoch-parity sets
+            for ids in (sl.ids, sl.ids + sl.ids_set):
+                self.buf[ids : ids + sl.w - sl.ids].fill_(DISPATCH_SENTINEL & 0xFF)
         self.peers = torch.tensor(ptrs, dtype=torch.int64, device=device)
         self.lws = torch.zeros(ll.nbytes // 4, dtype=torch.int32, device=device)
         rows = geo.num_ranks * self.cap

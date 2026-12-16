@@ -309,9 +309,6 @@ class DispatchSort:
         if cutlass.const_expr(self.early_routing):
             # only CTA 0 has tokens: it signals without arrivals
             solo = m <= self.WARPS
-            if bidx == 0:  # noqa: SIM102
-                if tidx == 0:
-                    ptx.st_b32(local + rm_o + rank * 4, m)
             t = bidx * self.WARPS + warp
             while t < m:
                 my_id = Int32(-1)
@@ -327,8 +324,6 @@ class DispatchSort:
                     ptx.st_b32(local + ids_o + row * 4, my_id)
                     ptx.st_b32(local + sl.w + row * 4, my_w)
                 t += self.num_ctas * self.WARPS
-            cute.arch.barrier()
-            signal_peers_once(lws + ll.arrive2, G, pb, sl.rout_flag, rank, ep + 1, solo)
         slot = Int32(0)
         t = bidx * self.WARPS + warp
         if cutlass.const_expr(self.sort):
@@ -462,6 +457,16 @@ class DispatchSort:
             signal_peers_once(lws + ll.arrive0, G, pb, sl.rout_flag, rank, ep + 1)
         else:
             signal_peers_once(lws + ll.arrive0, G, pb, sl.disp_cnt, rank, solo=solo)
+        if cutlass.const_expr(self.geo.num_ranks == 1):
+            # One GPU: re-arm the previous call's routing words; TcGemm's own
+            # tables poll those of the next call of that parity.
+            prev = ptx.ld_b32(local + sl.recv_m + (1 - par) * RECV_M_SET + rank * 4)
+            arm = local + sl.ids + Int64(1 - par) * sl.ids_set
+            arm = arm + Int64(rank * cap) * (SLOTS * 4)
+            i = bidx * self.threads + tidx
+            while i < prev * SLOTS:
+                ptx.st_b32(arm + Int64(i) * 4, Int32(DISPATCH_SENTINEL))
+                i += self.num_ctas * self.threads
 
         # ------------------------------------------------------------------
         # Phase 1: wait for every source
