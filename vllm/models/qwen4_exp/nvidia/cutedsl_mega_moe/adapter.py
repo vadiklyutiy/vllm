@@ -26,7 +26,7 @@ from vllm.model_executor.layers.fused_moe.self_dispatching import (
 from vllm.platforms import current_platform
 
 from .deployment import SUPPORTED_CAPABILITIES
-from .layout import HIDDEN, NUM_EXPERTS, TOPK
+from .layout import HIDDEN, INTER, NUM_EXPERTS, TOPK
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
@@ -86,8 +86,31 @@ def validate_qwen4_mega_moe_layer(layer: RoutedExperts) -> None:
         )
 
 
+def _shared_expert_weights(
+    mlp: torch.nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """A sigmoid-gated bf16 shared expert's (w13 [gate; up] and w2 TMA
+    descriptors, gate weights) for TcGemm, or None if it has another shape or
+    format."""
+    from .tc_gemm import shared_tensor_maps
+
+    weights = (
+        mlp.gate_up_proj.weight.data,
+        mlp.down_proj.weight.data,
+        mlp.expert_gate.weight.data.reshape(-1),
+    )
+    shapes = ((2 * INTER, HIDDEN), (HIDDEN, INTER), (HIDDEN,))
+    for w, shape in zip(weights, shapes):
+        if w.dtype != torch.bfloat16 or w.shape != shape or not w.is_contiguous():
+            return None
+    w13, w2, gate = weights
+    return (*shared_tensor_maps(w13.view(torch.uint8), w2.view(torch.uint8)), gate)
+
+
 def qwen4_mega_moe_weights(
-    layer: torch.nn.Module, quant_config: FusedMoEQuantConfig
+    layer: torch.nn.Module,
+    quant_config: FusedMoEQuantConfig,
+    shared_expert: torch.nn.Module | None = None,
 ) -> Qwen4MegaMoEWeights:
     """The layer's local experts as the megakernel reads them.
 
@@ -97,7 +120,8 @@ def qwen4_mega_moe_weights(
     value shared by all experts, so every EP rank quantizes its tokens with the
     global scale the expert ranks dequantize with. The alphas already include
     the input scales. Every per-expert tensor aliases its layer parameter, so
-    EPLB permutations reach the kernel.
+    EPLB permutations reach the kernel. `shared_expert` (one GPU): the
+    block's sigmoid-gated bf16 shared MLP, read in place by TcGemm.
     """
     from .runtime import Qwen4MegaMoEWeights
 
@@ -112,6 +136,7 @@ def qwen4_mega_moe_weights(
         fc2_alpha=quant_config.g2_alphas,
         a1_gscale=a1_gscale.reshape(-1)[:1],
         a2_gscale=a2_gscale.reshape(-1)[:1],
+        shared=None if shared_expert is None else _shared_expert_weights(shared_expert),
     )
     for name, param_name in _KERNEL_PARAMS:
         tensor = getattr(weights, name)
@@ -146,6 +171,14 @@ class Qwen4MegaMoELayer:
         the DP ranks, which every EP rank agrees on."""
         max_dp_tokens = max_num_tokens_across_dp()
         return num_tokens if max_dp_tokens is None else max_dp_tokens
+
+    def fuses_shared(self, num_tokens: int) -> bool:
+        """Whether a step of `num_tokens` tokens also runs the shared expert
+        (into the output), so the block must not."""
+        return (
+            self._weights.shared is not None
+            and self._workspace.variants(self.num_tokens_hint(num_tokens)).shared
+        )
 
     def __call__(
         self,

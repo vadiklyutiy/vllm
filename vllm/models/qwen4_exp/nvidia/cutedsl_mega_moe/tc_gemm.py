@@ -21,6 +21,12 @@ flags of its virtual expert. FC2 reduces the router-weighted bf16 rows into
 rows and router weights are read from the landing rows, every word polled
 until it landed.
 
+On one GPU the bf16 shared expert can join: virtual experts of up to `nb`
+of the rank's tokens, bf16 UMMAs on the same stage layout. Its FC1 jobs come
+first and run before the exchange (they read only the token rows) and write
+bf16 intermediates; its FC2 jobs, between the routed FC1 and FC2 jobs, reduce
+the gate-weighted rows into the output.
+
 Warps: 0-3 epilogues (TMEM lane quarters), 4 issues the UMMAs, 5 and 6 stage
 the B operands of alternate stages, 7 claims the jobs and issues the weight
 copies.
@@ -67,6 +73,13 @@ FC1_STAGES = HIDDEN // KC
 # 128-row w2 blocks per FC2 job (with one B operand)
 FP = 2
 FC2_JOBS = HIDDEN // ROWS // FP
+# The bf16 shared expert (one GPU): a stage holds 160 K (320 B rows, as the
+# NVFP4 stages' 640 K) and no scales. An FC1 job: 64 gate and 64 up rows; an
+# FC2 job: one 128-row block of w2.
+SKC = KC // 4
+FC1S_STAGES = HIDDEN // SKC
+FC2S_STAGES = INTER // SKC
+FC2S_JOBS = HIDDEN // ROWS
 NACC = 4
 WARPS = 8
 THREADS = WARPS * 32
@@ -93,6 +106,8 @@ _F_USED = 32
 _F_CLAIM = 80
 FLAG_WORDS = 128
 QUEUE = 32
+# a job number past every call's jobs
+_PAST = 1 << 30
 # misc words: TMEM address, the call's tag, virtual experts, the CTA's first
 # claimed job number, jobs in the queue, the call's first job number, then
 # the staged FC2 stage per ring slot
@@ -113,6 +128,11 @@ def max_vexperts(geo: EpGeometry, max_recv: int, nb: int, own_hint: int = 0) -> 
     if own_hint:
         return geo.local_experts + (geo.num_ranks * own_hint * SLOTS + nb - 1) // nb
     return geo.max_num_tiles(max_recv) + (max_recv * SLOTS + nb - 1) // nb
+
+
+def shared_flag_words(tokens: int) -> int:
+    """The shared expert's FC1 job flags for up to `tokens` tokens."""
+    return ((tokens + NB - 1) // NB) * JOB_FLAGS
 
 
 def job_flag_words(geo: EpGeometry, max_recv: int, own_hint: int) -> int:
@@ -207,7 +227,7 @@ class _Layout:
         return self.smem
 
 
-def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
+def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int, bf16: bool = False) -> str:
     """One stage's tcgen05 issue as a single block run by the whole warp, one
     elected thread issuing: 10 SFA and 10 SFB scale copies, 10 UMMAs, the
     commits (the same thread must commit what it issued). Operands: stage smem
@@ -215,7 +235,8 @@ def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
     flag, instruction descriptor, slot-free mbarrier, accumulator-full
     mbarrier (committed if nonzero). Descriptors are offsets from one base:
     smem addresses stay below 2^18. CuTe's `cute.gemm` / `cute.copy` would
-    elect a thread per instruction."""
+    elect a thread per instruction. `bf16`: 10 K-16 bf16 UMMAs on the same
+    32 B K steps, no scales."""
     cpb = umma.desc_bits(0, 128, umma.SW_NONE)
     ab = umma.desc_bits(16, 512, umma.SW_64B)
     bb = umma.desc_bits(16 * nb, 128, umma.SW_NONE)
@@ -225,7 +246,7 @@ def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
         "setp.ne.and.b32 r, $7, 0, e; cvt.u64.u32 ds, $0; shr.u64 ds, ds, 4;",
     ]
     cp = "tcgen05.cp.cta_group::1.32x128b.warpx4"
-    for c in range(CHUNKS):
+    for c in range(0 if bf16 else CHUNKS):
         t.append(
             f"add.s64 da, ds, {cpb + (A_BYTES + c * SF_ATOM) // 16};"
             f" add.u32 ta, $2, {4 * c}; @e {cp} [ta], da;"
@@ -233,12 +254,15 @@ def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
             f" add.u32 tb, $3, {4 * c}; @e {cp} [tb], db;"
         )
     mma = "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
+    if bf16:
+        mma = "tcgen05.mma.cta_group::1.kind::f16"
     for kk in range(CHUNKS):
+        scales = "" if bf16 else " [ta], [tb],"
         t.append(
             f"add.s64 da, ds, {ab + ((kk // 2) * 8192 + (kk % 2) * 32) // 16};"
             f" add.s64 db, ds, {bb + (B_OFF + kk * 32 * nb) // 16};"
             f" add.u32 ta, $2, {4 * kk}; add.u32 tb, $3, {4 * kk};"
-            f" @e {mma} [$1], da, db, $5, [ta], [tb], {'p' if kk == 0 else 'q'};"
+            f" @e {mma} [$1], da, db, $5,{scales} {'p' if kk == 0 else 'q'};"
         )
     commit = "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64"
     t.append(f"@e {commit} [$6]; @r {commit} [$7]; }}")
@@ -321,6 +345,7 @@ class TcGemm:
         own_hint: int = 0,
         evict_first: bool = True,
         lamport: bool = False,
+        shared: bool = False,
     ):
         """`own_hint` > 0: the tables come from the received routing of up
         to that many tokens per source instead of DispatchSort's tile tables
@@ -330,7 +355,10 @@ class TcGemm:
         evict-first; `lamport` (with `own_hint`): the rows came by the Lamport
         dispatch, `own_hint` slots per source: every word is read from the
         landing rows, polled until it landed, instead of after the
-        exchange."""
+        exchange; `shared` (one GPU): also the bf16 shared expert of the
+        rank's tokens (up to `max_recv`), its FC1 jobs before the exchange or
+        DispatchSort (they need neither) and its FC2 jobs, weighted by
+        DispatchSort's gates, between the routed FC1 and FC2 jobs."""
         self.G = num_ctas
         self.cap = cap
         self.geo = geo
@@ -339,12 +367,15 @@ class TcGemm:
         self.early = own_hint > 0
         self.evict_first = evict_first
         self.lamport = lamport
+        self.shared = shared
         assert not lamport or own_hint
+        assert not shared or (geo.num_ranks == 1 and not lamport)
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
         self.L = _Layout(geo, max_recv, NB, own_hint)
         assert self.L.max_tiles <= self.ll.max_tiles and own_hint <= cap
         self.text = _stage_ptx(NB, self.L.sfb_off, self.L.sfb_pitch)
+        self.text_bf16 = _stage_ptx(NB, self.L.sfb_off, self.L.sfb_pitch, True)
 
     @cute.jit
     def __call__(
@@ -364,8 +395,19 @@ class TcGemm:
         rs: Int64,
         wfl: Int64,
         flags: Int64,
+        hs: Int64,
+        m: Int32,
+        tmap13s: Int64,
+        tmap2s: Int64,
+        inter_s: Int64,
+        sg: Int64,
+        sfl: Int64,
         stream: cuda.CUstream,
     ):
+        """With `shared`: the rank's `m` bf16 token rows `hs`, the shared
+        expert's w13 / w2 TMA descriptors, its bf16 intermediates (`m` x
+        INTER), the tokens' gates and its job flags (`shared_flag_words`);
+        unused otherwise."""
         self.kernel(
             local,
             rank,
@@ -382,6 +424,13 @@ class TcGemm:
             rs,
             wfl,
             flags,
+            hs,
+            m,
+            tmap13s,
+            tmap2s,
+            inter_s,
+            sg,
+            sfl,
         ).launch(
             grid=[self.G, 1, 1],
             block=[THREADS, 1, 1],
@@ -424,6 +473,21 @@ class TcGemm:
         return x & 511, (x >> 9) & (POS_LIMIT - 1), (x >> 26) & 63
 
     @cute.jit
+    def _sinfo(self, j, m):
+        """(first token, tokens) of the shared expert's virtual expert `j` of
+        the `m` tokens."""
+        return j * self.nb, cutlass.min(m - j * self.nb, self.nb)
+
+    @staticmethod
+    def _ranges(nu, nsv):
+        """First job numbers of the routed FC1, shared FC2 and routed FC2 jobs
+        of `nu` routed and `nsv` shared virtual experts (the shared FC1 jobs
+        come first)."""
+        na = nsv * FC1_JOBS
+        n1 = na + nu * FC1_JOBS
+        return na, n1, n1 + nsv * FC2S_JOBS
+
+    @cute.jit
     def _pair(self, lws, base, pos):
         """(received row, expanded index row * SLOTS + slot) of list position
         `pos`; with the Lamport dispatch the second is the landing rows' pair
@@ -463,8 +527,16 @@ class TcGemm:
         rs: Int64,
         wfl: Int64,
         flags: Int64,
+        hs: Int64,
+        m: Int32,
+        tmap13s: Int64,
+        tmap2s: Int64,
+        inter_s: Int64,
+        sg: Int64,
+        sfl: Int64,
     ):
         L = self.L
+        sh = (hs, m, tmap13s, tmap2s, inter_s, sg, sfl)
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
         alloc = cutlass.utils.SmemAllocator()
@@ -507,6 +579,81 @@ class TcGemm:
         if cutlass.const_expr(self.own_hint):
             # the previous Combine set the epoch; read before the exchange lands
             par = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") & 1
+        # each role's queue position, stage, accumulator use; the next claim
+        k = Int32(0)
+        s = Int32(0)
+        ka = Int32(0)
+        nxt = Int32(0)
+        nsv = 0
+        if cutlass.const_expr(self.shared):
+            # The shared expert's FC1 jobs, before the exchange: it needs
+            # neither the routing nor DispatchSort's output rows.
+            nsv = (m + self.nb - 1) // self.nb
+            na = nsv * FC1_JOBS
+            _fence_before()
+            cute.arch.barrier()
+            _fence_after()
+            if warp < EPI_WARPS:
+                k, s, ka = self._epilogue(
+                    local,
+                    local,
+                    lws,
+                    gs2_ptr,
+                    acc,
+                    rq,
+                    rs,
+                    wfl,
+                    base,
+                    Int32(0),
+                    nsv,
+                    na,
+                    sh,
+                    k,
+                    s,
+                    ka,
+                )
+            if warp == MMA_WARP:
+                k, s, ka = self._mma(base, Int32(0), nsv, na, m, k, s, ka)
+            if warp == STG_WARP or warp == STG_WARP + 1:
+                k, s = self._stage(
+                    local,
+                    local,
+                    lws,
+                    rq,
+                    rs,
+                    wfl,
+                    flags,
+                    base,
+                    Int32(0),
+                    nsv,
+                    na,
+                    sh,
+                    k,
+                    s,
+                )
+            if warp == PROD_WARP:
+                nxt = misc[_M_FIRST]
+                k, s, nxt = self._produce(
+                    w13,
+                    w13_sf,
+                    w2,
+                    w2_sf,
+                    flags,
+                    base,
+                    Int32(0),
+                    nsv,
+                    na,
+                    sh,
+                    k,
+                    s,
+                    nxt,
+                    True,
+                )
+            _fence_before()
+            cute.arch.barrier()
+            _fence_after()
+        if cutlass.const_expr(self.own_hint):
+            # in the ring: after the shared FC1 jobs
             mask = _smem(base + L.mask, self.geo.local_experts * L.mw)
             i = tidx
             while i < self.geo.local_experts * L.mw:
@@ -534,14 +681,64 @@ class TcGemm:
         else:
             self._tables(lws, base)
         nu = misc[_M_NV]
+        total = nu * (FC1_JOBS + FC2_JOBS) + nsv * (FC1_JOBS + FC2S_JOBS)
         if warp < EPI_WARPS:
-            self._epilogue(local, land, lws, gs2_ptr, acc, rq, rs, wfl, base, nu)
+            self._epilogue(
+                local,
+                land,
+                lws,
+                gs2_ptr,
+                acc,
+                rq,
+                rs,
+                wfl,
+                base,
+                nu,
+                nsv,
+                total,
+                sh,
+                k,
+                s,
+                ka,
+            )
         if warp == MMA_WARP:
-            self._mma(base, nu)
+            self._mma(base, nu, nsv, total, m, k, s, ka)
         if warp == STG_WARP or warp == STG_WARP + 1:
-            self._stage(local, land, lws, rq, rs, wfl, flags, base, nu)
+            self._stage(
+                local,
+                land,
+                lws,
+                rq,
+                rs,
+                wfl,
+                flags,
+                base,
+                nu,
+                nsv,
+                total,
+                sh,
+                k,
+                s,
+            )
         if warp == PROD_WARP:
-            self._produce(w13, w13_sf, w2, w2_sf, flags, base, nu)
+            if cutlass.const_expr(not self.shared):
+                nxt = misc[_M_FIRST]
+            self._produce(
+                w13,
+                w13_sf,
+                w2,
+                w2_sf,
+                flags,
+                base,
+                nu,
+                nsv,
+                total,
+                sh,
+                k,
+                s,
+                nxt,
+                False,
+            )
         _fence_before()
         cute.arch.barrier()
         if warp == MMA_WARP:
@@ -550,6 +747,15 @@ class TcGemm:
                 cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + _M_TMEM),
                 umma.TMEM_COLS,
             )
+        if cutlass.const_expr(self.geo.num_ranks == 1):  # noqa: SIM102
+            # One GPU: no Combine follows; the last CTA advances the epoch.
+            if tidx == 0:
+                cute.arch.fence_acq_rel_gpu()
+                if _atom_inc(lws + self.ll.done) == self.G - 1:
+                    ptx.st_b32(lws + self.ll.done, 0)
+                    ep = _ldg(lws + self.ll.epoch, sem="relaxed", scope="gpu")
+                    cute.arch.fence_acq_rel_gpu()
+                    ptx.st_b32(lws + self.ll.epoch, ep + 1)
         if cutlass.const_expr(self.early):
             # complete only after DispatchSort, as Combine's wait assumes
             cute.arch.griddepcontrol_wait()
@@ -750,10 +956,12 @@ class TcGemm:
         cute.arch.barrier()
 
     @cute.jit
-    def _issue(self, s, src, sfsrc, base):
+    def _issue(self, s, src, sfsrc, base, row0=0, z=0, halves: bool = False):
         """Producer warp: weights of stage `s` into ring slot `s % nstages`:
         the five `umma.sw64_tiles_` tiles at `src` (128 rows x 640 K), then
-        the stage's 10 scale atoms from `sfsrc`."""
+        the stage's 10 scale atoms from `sfsrc`; bf16 (`sfsrc` None): 128
+        rows from `row0` and 64 B K chunks `z..` of the TMA descriptor `src`,
+        no scales, `halves`: 64 rows from `row0` of each half (4D)."""
         lane = cute.arch.lane_idx()
         ns = self.L.nstages
         slot = s % ns
@@ -762,73 +970,121 @@ class TcGemm:
         if lane == 0:
             full = self._bar(base, slot)
             dst = base + slot * self.L.stage
-            cute.arch.mbarrier_arrive_and_expect_tx(full, STAGE_TX)
-            ef = self.evict_first
             fb = full.toint()
-            ptx.bulk_g2s(dst, src, A_BYTES, fb, ef)
-            ptx.bulk_g2s(dst + A_BYTES, sfsrc, SFA_BYTES, fb, ef)
+            if cutlass.const_expr(sfsrc is None):
+                cute.arch.mbarrier_arrive_and_expect_tx(full, A_BYTES)
+                if cutlass.const_expr(halves):
+                    umma.tma_4d(dst, src, Int32(0), row0, Int32(0), z, fb)
+                else:
+                    umma.tma_3d(dst, src, Int32(0), row0, z, fb)
+            else:
+                cute.arch.mbarrier_arrive_and_expect_tx(full, STAGE_TX)
+                ef = self.evict_first
+                ptx.bulk_g2s(dst, src, A_BYTES, fb, ef)
+                ptx.bulk_g2s(dst + A_BYTES, sfsrc, SFA_BYTES, fb, ef)
         cute.arch.sync_warp()
 
     @cute.jit
-    def _produce(self, w13, w13_sf, w2, w2_sf, flags, base, nu):
+    def _produce(
+        self,
+        w13,
+        w13_sf,
+        w2,
+        w2_sf,
+        flags,
+        base,
+        nu,
+        nsv,
+        end,
+        sh,
+        k,
+        s,
+        nxt,
+        before_exchange: bool,
+    ):
         """Producer warp: claims the jobs, posts them to the CTA's queue and
         issues their weight stages; the next job is claimed once the current
         one's stages are issued, so CTAs that start late (on SMs DispatchSort
-        still held) find jobs. Once out of jobs the CTA triggers Combine's
-        launch: every CTA has started by then, so Combine cannot take their
-        SMs. Without jobs the CTA's claim advances the call's first job
-        number instead. A CTA that read the next call's first job number (it
+        still held) find jobs. Once out of jobs the CTA triggers the next
+        kernel's launch (Combine's; on one GPU the next layer's): every CTA
+        has started by then, so it cannot take their SMs. Without jobs the
+        CTA's claim advances the call's first job number instead. A CTA that
+        read the next call's first job number (it
         started after the last FC2 job advanced it) sees a negative job: its
-        claim was past the end."""
+        claim was past the end. Jobs from `end` on end the loop, posted but
+        not claimed past: `before_exchange` (the shared FC1 jobs) leaves the
+        first later job for the next loop. Returns the queue position, stage
+        and claim to continue from."""
         misc = self._misc(base)
         queue = _smem(base + self.L.queue, QUEUE)
         cbase = misc[_M_CBASE]
-        total = nu * (FC1_JOBS + FC2_JOBS)
-        nxt = misc[_M_FIRST]
-        if nu == 0:  # noqa: SIM102
-            if cute.arch.lane_idx() == 0:
-                _atom_inc(flags + _F_BASE * 4)
-        s = Int32(0)
-        k = Int32(0)
+        na, n1, n2 = self._ranges(nu, nsv)
+        if cutlass.const_expr(not before_exchange):  # noqa: SIM102
+            if end == 0:  # noqa: SIM102
+                if cute.arch.lane_idx() == 0:
+                    _atom_inc(flags + _F_BASE * 4)
         done = Int32(0)
         while done == Int32(0):
             c = cute.arch.shuffle_sync(nxt, 0) - cbase
             if c < 0:
-                c = total
+                c = Int32(_PAST)
             if cute.arch.lane_idx() == 0:
                 queue[k % QUEUE] = c
                 cute.arch.store(
                     misc.iterator + _M_QLEN, k + 1, sem="release", scope="cta"
                 )
-            if c >= total:
+            if c >= end:
                 done = Int32(1)
-                cute.arch.griddepcontrol_launch_dependents()
-            elif c < nu * FC1_JOBS:
-                e, _, _ = self._info(base, c // FC1_JOBS)
-                row0 = e * FC1_N + (c % FC1_JOBS) * ROWS
-                for q in cutlass.range_constexpr(FC1_STAGES):
-                    self._issue(
-                        s,
-                        w13 + Int64(row0) * (HIDDEN // 2) + q * A_BYTES,
-                        w13_sf + Int64(row0) * (HIDDEN // 16) + q * SFA_BYTES,
-                        base,
-                    )
-                    s += 1
+                if cutlass.const_expr(not before_exchange):
+                    cute.arch.griddepcontrol_launch_dependents()
             else:
-                g = c - nu * FC1_JOBS
-                e, _, _ = self._info(base, g // FC2_JOBS)
-                for h in cutlass.range_constexpr(FP):
-                    row0 = e * HIDDEN + ((g % FC2_JOBS) * FP + h) * ROWS
-                    self._issue(
-                        s,
-                        w2 + Int64(row0) * (INTER // 2),
-                        w2_sf + Int64(row0) * (INTER // 16),
-                        base,
-                    )
-                    s += 1
-            if c < total:
+                if c < na:
+                    if cutlass.const_expr(self.shared):
+                        for q in cutlass.range_constexpr(FC1S_STAGES):
+                            self._issue(
+                                s,
+                                sh[2],
+                                None,
+                                base,
+                                (c % FC1_JOBS) * (ROWS // 2),
+                                Int32(q * (KC // 128)),
+                                True,
+                            )
+                            s += 1
+                elif c < n1:
+                    e, _, _ = self._info(base, (c - na) // FC1_JOBS)
+                    row0 = e * FC1_N + ((c - na) % FC1_JOBS) * ROWS
+                    for q in cutlass.range_constexpr(FC1_STAGES):
+                        self._issue(
+                            s,
+                            w13 + Int64(row0) * (HIDDEN // 2) + q * A_BYTES,
+                            w13_sf + Int64(row0) * (HIDDEN // 16) + q * SFA_BYTES,
+                            base,
+                        )
+                        s += 1
+                elif c < n2:
+                    if cutlass.const_expr(self.shared):
+                        row0 = ((c - n1) % FC2S_JOBS) * ROWS
+                        for q in cutlass.range_constexpr(FC2S_STAGES):
+                            self._issue(
+                                s, sh[3], None, base, row0, Int32(q * (KC // 128))
+                            )
+                            s += 1
+                else:
+                    g = c - n2
+                    e, _, _ = self._info(base, g // FC2_JOBS)
+                    for h in cutlass.range_constexpr(FP):
+                        row0 = e * HIDDEN + ((g % FC2_JOBS) * FP + h) * ROWS
+                        self._issue(
+                            s,
+                            w2 + Int64(row0) * (INTER // 2),
+                            w2_sf + Int64(row0) * (INTER // 16),
+                            base,
+                        )
+                        s += 1
                 nxt = self._claim(flags)
-            k += 1
+                k += 1
+        return k, s, nxt
 
     @cute.jit
     def _wait(self, bar, parity):
@@ -836,10 +1092,10 @@ class TcGemm:
             pass
 
     @cute.jit
-    def _mma_stage(self, s, a, acc0, last, idesc, taddr, base):
-        """MMA warp: the 10 K-64 UMMAs of stage `s` into accumulator `a`
-        (`acc0`: the first one accumulates too), then frees the slot and,
-        for the job's `last` stage, signals the accumulator."""
+    def _mma_stage(self, s, a, acc0, last, idesc, taddr, base, bf16: bool = False):
+        """MMA warp: the 10 UMMAs of stage `s` into accumulator `a` (`acc0`:
+        the first one accumulates too), then frees the slot and, for the
+        job's `last` stage, signals the accumulator."""
         ns = self.L.nstages
         slot = s % ns
         self._wait(self._bar(base, slot), (s // ns) & 1)
@@ -854,63 +1110,85 @@ class TcGemm:
             idesc,
             self._bar(base, ns + slot).toint(),
             self._bar(base, 2 * ns + a).toint() * last,
-            text=self.text,
+            text=self.text_bf16 if bf16 else self.text,
         )
 
     @cute.jit
-    def _mma(self, base, nu):
+    def _mma_acc(self, base, ka):
+        """MMA warp: accumulator of use `ka`, once its previous use is read."""
+        a = ka % NACC
+        if ka >= NACC:
+            self._wait(
+                self._bar(base, 2 * self.L.nstages + NACC + a), ((ka // NACC) + 1) & 1
+            )
+        return a
+
+    @cute.jit
+    def _mma_job(self, s, ka, nstages, idesc, taddr, base, bf16: bool = False):
+        """MMA warp: stages `s .. s + nstages - 1` into accumulator use
+        `ka`."""
+        a = self._mma_acc(base, ka)
+        q = Int32(0)
+        while q < nstages:
+            self._mma_stage(
+                s + q,
+                a,
+                Int32(q > 0),
+                Int32(q == nstages - 1),
+                idesc,
+                taddr,
+                base,
+                bf16,
+            )
+            q += 1
+
+    @cute.jit
+    def _mma(self, base, nu, nsv, end, m, k, s, ka):
         """MMA warp: an FC1 job accumulates its 4 stages into one accumulator
         (`NACC` of them, `nb` columns each), an FC2 job each stage into
-        its own; N is the virtual expert's token count rounded up to 8."""
+        its own, a shared FC1 or FC2 job its 4 stages into one; N is the
+        virtual expert's token count rounded up to 8 (16 for bf16). Returns
+        the queue position, stage and accumulator use to continue from."""
         taddr = self._misc(base)[_M_TMEM]
-        ns = self.L.nstages
-        total = nu * (FC1_JOBS + FC2_JOBS)
         idesc0 = Int32(umma.instr_desc_nvf4(8) & ~(63 << 17))
-        s = Int32(0)
-        k = Int32(0)
-        ka = Int32(0)
+        idesc0s = Int32(umma.instr_desc_bf16(16) & ~(63 << 17))
+        na, n1, n2 = self._ranges(nu, nsv)
         done = Int32(0)
         while done == Int32(0):
             c = self._job(base, k)
-            if c >= total:
+            if c >= end:
                 done = Int32(1)
-            elif c < nu * FC1_JOBS:
-                _, _, cnt = self._info(base, c // FC1_JOBS)
-                idesc = idesc0 | (((cnt + 7) >> 3) << 17)
-                a = ka % NACC
-                if ka >= NACC:
-                    self._wait(
-                        self._bar(base, 2 * ns + NACC + a),
-                        ((ka // NACC) + 1) & 1,
-                    )
-                q = Int32(0)
-                while q < FC1_STAGES:
-                    self._mma_stage(
-                        s,
-                        a,
-                        Int32(q > 0),
-                        Int32(q == FC1_STAGES - 1),
-                        idesc,
-                        taddr,
-                        base,
-                    )
-                    s += 1
-                    q += 1
-                ka += 1
             else:
-                _, _, cnt = self._info(base, (c - nu * FC1_JOBS) // FC2_JOBS)
-                idesc = idesc0 | (((cnt + 7) >> 3) << 17)
-                for _h in cutlass.range_constexpr(FP):
-                    a = ka % NACC
-                    if ka >= NACC:
-                        self._wait(
-                            self._bar(base, 2 * ns + NACC + a),
-                            ((ka // NACC) + 1) & 1,
-                        )
-                    self._mma_stage(s, a, Int32(0), Int32(1), idesc, taddr, base)
-                    s += 1
+                if c < na:
+                    if cutlass.const_expr(self.shared):
+                        _, cnt = self._sinfo(c // FC1_JOBS, m)
+                        idesc = idesc0s | (((cnt + 15) >> 4) << 18)
+                        self._mma_job(s, ka, FC1S_STAGES, idesc, taddr, base, True)
+                        s += FC1S_STAGES
+                        ka += 1
+                elif c < n1:
+                    _, _, cnt = self._info(base, (c - na) // FC1_JOBS)
+                    idesc = idesc0 | (((cnt + 7) >> 3) << 17)
+                    self._mma_job(s, ka, FC1_STAGES, idesc, taddr, base)
+                    s += FC1_STAGES
                     ka += 1
-            k += 1
+                elif c < n2:
+                    if cutlass.const_expr(self.shared):
+                        _, cnt = self._sinfo((c - n1) // FC2S_JOBS, m)
+                        idesc = idesc0s | (((cnt + 15) >> 4) << 18)
+                        self._mma_job(s, ka, FC2S_STAGES, idesc, taddr, base, True)
+                        s += FC2S_STAGES
+                        ka += 1
+                else:
+                    _, _, cnt = self._info(base, (c - n2) // FC2_JOBS)
+                    idesc = idesc0 | (((cnt + 7) >> 3) << 17)
+                    for _h in cutlass.range_constexpr(FP):
+                        a = self._mma_acc(base, ka)
+                        self._mma_stage(s, a, Int32(0), Int32(1), idesc, taddr, base)
+                        s += 1
+                        ka += 1
+                k += 1
+        return k, s, ka
 
     @cute.jit
     def _publish(self, s, base, fc2: bool):
@@ -929,10 +1207,15 @@ class TcGemm:
             cute.arch.mbarrier_arrive(self._bar(base, slot))
 
     @cute.jit
-    def _stage(self, local, land, lws, rq, rs, wfl, flags, base, nu):
+    def _stage(
+        self, local, land, lws, rq, rs, wfl, flags, base, nu, nsv, end, sh, k, s
+    ):
         """Staging warp `k`: B operands of stages `k, k + 2, ...`: the FC1
         stages' K slices of the job's received rows, the FC2 stages' FC1
-        intermediates (once the job's FC1 flags carry this call's tag)."""
+        intermediates (once the job's FC1 flags carry this call's tag); the
+        shared FC1 stages' K slices of the token rows, the shared FC2 stages'
+        bf16 intermediates. Returns the queue position and stage to continue
+        from."""
         sl = self.sl
         xs = local + sl.x
         sfs = local + sl.sf
@@ -942,48 +1225,74 @@ class TcGemm:
         warp = cute.arch.thread_idx()[0] // 32
         lane = cute.arch.lane_idx()
         kw = warp - STG_WARP
-        ns = self.L.nstages
         tag = self._misc(base)[_M_TAG]
-        total = nu * (FC1_JOBS + FC2_JOBS)
-        s = Int32(0)
-        k = Int32(0)
+        na, n1, n2 = self._ranges(nu, nsv)
+        # FC2 jobs, which read FC1 job flags
+        readers = nu * FC2_JOBS + nsv * FC2S_JOBS
         done = Int32(0)
         while done == Int32(0):
             c = self._job(base, k)
-            if c >= total:
+            if c >= end:
                 done = Int32(1)
-            elif c < nu * FC1_JOBS:
-                _, start, cnt = self._info(base, c // FC1_JOBS)
-                row, ex = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
-                if cutlass.const_expr(self.lamport):
-                    row = ex // SLOTS
-                row = Int64(row)
-                q = kw
-                while q < FC1_STAGES:
-                    sq = s + q
-                    b = self._load_b(
-                        xs + row * X_BYTES + q * SLICE,
-                        sfs + row * SF_BYTES + q * SLICE_SF,
-                        self.lamport,
-                    )
-                    if sq >= ns:
-                        self._wait(self._bar(base, ns + sq % ns), ((sq // ns) + 1) & 1)
-                    self._store_b(b, lane, cnt, base + (sq % ns) * self.L.stage)
-                    self._publish(sq, base, False)
-                    q += 2
-                s += FC1_STAGES
             else:
-                if (s // FP) % 2 == kw:
-                    self._stage_fc2(
-                        c - nu * FC1_JOBS, s, rq, rs, wfl, flags, tag, base, nu
-                    )
-                s += FP
-            k += 1
+                if c < na:
+                    if cutlass.const_expr(self.shared):
+                        start, cnt = self._sinfo(c // FC1_JOBS, sh[1])
+                        row = Int64(start + cutlass.min(lane, cnt - 1))
+                        src = sh[0] + row * (2 * HIDDEN)
+                        q = kw
+                        while q < FC1S_STAGES:
+                            b = self._load_b(src + q * SLICE)
+                            self._put_b(b, s + q, lane, cnt, base, False)
+                            q += 2
+                        s += FC1S_STAGES
+                elif c < n1:
+                    _, start, cnt = self._info(base, (c - na) // FC1_JOBS)
+                    row, ex = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
+                    if cutlass.const_expr(self.lamport):
+                        row = ex // SLOTS
+                    row = Int64(row)
+                    q = kw
+                    while q < FC1_STAGES:
+                        b = self._load_b(
+                            xs + row * X_BYTES + q * SLICE,
+                            sfs + row * SF_BYTES + q * SLICE_SF,
+                            self.lamport,
+                        )
+                        self._put_b(b, s + q, lane, cnt, base, False)
+                        q += 2
+                    s += FC1_STAGES
+                elif c < n2:
+                    if cutlass.const_expr(self.shared):
+                        if k % 2 == kw:
+                            self._stage_fc2s(
+                                c - n1, s, flags, tag, base, readers, end, sh
+                            )
+                        s += FC2S_STAGES
+                else:
+                    if (s // FP) % 2 == kw:
+                        self._stage_fc2(
+                            c - n2, s, rq, rs, wfl, flags, tag, base, readers, end
+                        )
+                    s += FP
+                k += 1
+        return k, s
 
     @cute.jit
-    def _load_b(self, src, ssrc, landed: bool = False):
+    def _put_b(self, b, s, c, cnt, base, fc2: bool):
+        """Staging warp: B operand `b` (`_load_b`) into stage `s` once its
+        slot is free, then publish it."""
+        ns = self.L.nstages
+        if s >= ns:
+            self._wait(self._bar(base, ns + s % ns), ((s // ns) + 1) & 1)
+        self._store_b(b, c, cnt, base + (s % ns) * self.L.stage)
+        self._publish(s, base, fc2)
+
+    @cute.jit
+    def _load_b(self, src, ssrc=None, landed: bool = False):
         """This lane's token's K slice (320 B at `src`) and its scales (40 B
-        at `ssrc`); `landed`: from Lamport landing rows, polled."""
+        at `ssrc`, none for bf16); `landed`: from Lamport landing rows,
+        polled."""
         d = cute.make_rmem_tensor((4, SLICE // 16), Int32)
         if cutlass.const_expr(landed):
             v = _landed(src, SLICE // 16, 16, 4)
@@ -992,6 +1301,8 @@ class TcGemm:
                     d[i, j] = v[4 * j + i]
         else:
             cute.autovec_copy(_gmem(src, (4, SLICE // 16), align=16), d)
+        if cutlass.const_expr(ssrc is None):
+            return d, None
         sf = cute.make_rmem_tensor(SLICE_SF // 4, Int32)
         if cutlass.const_expr(landed):
             v = _landed(ssrc, SLICE_SF // 8, 8, 2)
@@ -1013,26 +1324,46 @@ class TcGemm:
                 cute.make_layout((4, SLICE // 16), stride=(1, 4 * self.nb)),
             )
             cute.autovec_copy(d, dst)
-            sfd = cute.make_tensor(
-                ptx.sptr(st + self.L.sfb_off + c * 16),
-                cute.make_layout(SLICE_SF // 4, stride=self.L.sfb_pitch // 4),
-            )
-            cute.autovec_copy(sf, sfd)
+            if cutlass.const_expr(sf is not None):
+                sfd = cute.make_tensor(
+                    ptx.sptr(st + self.L.sfb_off + c * 16),
+                    cute.make_layout(SLICE_SF // 4, stride=self.L.sfb_pitch // 4),
+                )
+                cute.autovec_copy(sf, sfd)
 
     @cute.jit
-    def _stage_fc2(self, g, s, rq, rs, wfl, flags, tag, base, nu):
+    def _wait_tag(self, fl, tag):
+        """Staging warp: until the job flags at `fl` (one per lane) carry the
+        call's tag."""
+        ok = Int32(0)
+        while ok == Int32(0):
+            got = cute.arch.load(fl, Int32, sem="acquire", scope="gpu")
+            ok = Int32(cute.arch.vote_all_sync(got == tag))
+        cute.arch.sync_warp()
+
+    @cute.jit
+    def _stage_fc2s(self, g, s, flags, tag, base, readers, total, sh):
+        """Staging warp: the shared FC2 job `g`'s bf16 intermediates into its
+        stages `s ..`."""
+        lane = cute.arch.lane_idx()
+        j = g // FC2S_JOBS
+        start, cnt = self._sinfo(j, sh[1])
+        self._wait_tag(ptx.gptr(sh[6] + (j * JOB_FLAGS + lane % JOB_FLAGS) * 4), tag)
+        row = Int64(start + cutlass.min(lane, cnt - 1))
+        for q in cutlass.range_constexpr(FC2S_STAGES):
+            b = self._load_b(sh[4] + row * (2 * INTER) + q * SLICE)
+            self._put_b(b, s + q, lane, cnt, base, True)
+        self._read_done(flags, tag, base, readers, total)
+
+    @cute.jit
+    def _stage_fc2(self, g, s, rq, rs, wfl, flags, tag, base, readers, total):
         """Staging warp: FC2 job `g`'s intermediates into stages `s ..`
         (one per 128-row w2 block of the job, the same B operand)."""
         lane = cute.arch.lane_idx()
         ns = self.L.nstages
         v = g // FC2_JOBS
         _, start, cnt = self._info(base, v)
-        fl = ptx.gptr(wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 4)
-        ok = Int32(0)
-        while ok == Int32(0):
-            got = cute.arch.load(fl, Int32, sem="acquire", scope="gpu")
-            ok = Int32(cute.arch.vote_all_sync(got == tag))
-        cute.arch.sync_warp()
+        self._wait_tag(ptx.gptr(wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 4), tag)
         pos = start + cutlass.min(lane, cnt - 1)
         b = self._load_b(rq + Int64(pos) * I_ROW, rs + Int64(pos) * IS_ROW)
         for h in cutlass.range_constexpr(FP):
@@ -1043,19 +1374,46 @@ class TcGemm:
             self._store_b(b, lane, cnt, base + ((s + h) % ns) * self.L.stage)
         for h in cutlass.range_constexpr(FP):
             self._publish(s + h, base, True)
-        if lane == 0:  # noqa: SIM102
-            # the call's last FC2 job to read its intermediates advances the
-            # tag and the job numbers (every CTA claims once past the last job)
-            if _atom_inc(flags + _F_USED * 4) + 1 == nu * FC2_JOBS:
+        self._read_done(flags, tag, base, readers, total)
+
+    @cute.jit
+    def _read_done(self, flags, tag, base, readers, total):
+        """Staging warp: this FC2 job read its FC1 job flags; the call's last
+        of `readers` advances the tag and the job numbers past `total` (every
+        CTA claims once past the last job)."""
+        if cute.arch.lane_idx() == 0:  # noqa: SIM102
+            if _atom_inc(flags + _F_USED * 4) + 1 == readers:
                 cute.arch.store(ptx.gptr(flags + _F_USED * 4), Int32(0))
                 cute.arch.store(
                     ptx.gptr(flags + _F_BASE * 4),
-                    self._misc(base)[_M_CBASE] + nu * (FC1_JOBS + FC2_JOBS) + self.G,
+                    self._misc(base)[_M_CBASE] + total + self.G,
                 )
                 cute.arch.store(ptx.gptr(flags), tag)
 
     @cute.jit
-    def _epilogue(self, local, land, lws, gs2_ptr, acc, rq, rs, wfl, base, nu):
+    def _epilogue(
+        self,
+        local,
+        land,
+        lws,
+        gs2_ptr,
+        acc,
+        rq,
+        rs,
+        wfl,
+        base,
+        nu,
+        nsv,
+        end,
+        sh,
+        k,
+        s,
+        ka,
+    ):
+        """Epilogue warps: FC1 jobs' SwiGLU intermediates (NVFP4; bf16 for the
+        shared expert), then their job flag; FC2 jobs' weighted rows into
+        `acc` (the shared expert's by the tokens' gates). Returns the queue
+        position, stage and accumulator use to continue from."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         warp = tidx // 32
@@ -1065,86 +1423,134 @@ class TcGemm:
         gs2 = _ldg(gs2_ptr, Float32)
         tag = misc[_M_TAG]
         tl = misc[_M_TMEM] + ((warp * 32) << 16) + L.acc_col
-        total = nu * (FC1_JOBS + FC2_JOBS)
-        s = Int32(0)
-        k = Int32(0)
-        ka = Int32(0)
+        na, n1, n2 = self._ranges(nu, nsv)
         done = Int32(0)
         while done == Int32(0):
             c = self._job(base, k)
             gbuf = base + L.gbuf + (k % 2) * L.gsz
-            if c >= total:
+            if c >= end:
                 done = Int32(1)
-            elif c < nu * FC1_JOBS:
-                v = c // FC1_JOBS
-                jb = c % FC1_JOBS
-                e, start, cnt = self._info(base, v)
-                al = alpha[e]
-                ta = self._acc_wait(base, tl, ka)
-                # token groups of 4: warps 0-1 (up rows) take the even ones,
-                # warps 2-3 (gate rows) the odd ones; slot c of gbuf holds the
-                # half of token c the other pair needs
-                gb = _smem(gbuf, L.gsz // 4)
-                odd = warp // 2
-                g = 1 - odd
-                while 4 * g < cnt:
-                    x = umma.ld_acc(ta + 4 * g, 4)
-                    for i in cutlass.range_constexpr(4):
-                        gb[(4 * g + i) * 64 + tidx % 64] = x[i]
-                    g += 2
-                cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
-                g = odd
-                while 4 * g < cnt:
-                    x = umma.ld_acc(ta + 4 * g, 4)
-                    self._fc1_out(x, g, gbuf, start, cnt, jb, al, gs2, rq, rs)
-                    g += 2
-                self._acc_free(base, ka)
-                cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
-                if tidx == 0:
-                    cute.arch.store(
-                        ptx.gptr(wfl + (v * JOB_FLAGS + jb) * 4),
-                        tag,
-                        sem="release",
-                        scope="gpu",
-                    )
-                s += FC1_STAGES
-                ka += 1
             else:
-                g = c - nu * FC1_JOBS
-                e, start, cnt = self._info(base, g // FC2_JOBS)
-                al = alpha[self.geo.local_experts + e]
-                n, p = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
-                if cutlass.const_expr(self.lamport):
-                    twl = recast_val(
-                        _landed(land + self.sl.lw + Int64(p) * 4)[0], Float32
-                    )
-                else:
-                    twl = _ldg(local + self.sl.w + Int64(p) * 4, Float32)
-                cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
-                for h in cutlass.range_constexpr(FP):
+                if c < na:
+                    if cutlass.const_expr(self.shared):
+                        j = c // FC1_JOBS
+                        jb = c % FC1_JOBS
+                        start, cnt = self._sinfo(j, sh[1])
+                        ta = self._acc_wait(base, tl, ka)
+                        self._fc1_job(ta, cnt, gbuf, start, jb, None, None, sh[4])
+                        self._acc_free(base, ka)
+                        self._job_done(sh[6] + (j * JOB_FLAGS + jb) * 4, tag)
+                        s += FC1S_STAGES
+                        ka += 1
+                elif c < n1:
+                    v = (c - na) // FC1_JOBS
+                    jb = (c - na) % FC1_JOBS
+                    e, start, cnt = self._info(base, v)
                     ta = self._acc_wait(base, tl, ka)
-                    staged = misc.iterator + (_M_STAGED + s % L.nstages)
-                    while (
-                        cute.arch.load(staged, Int32, sem="acquire", scope="cta")
-                        < s + 1
-                    ):
-                        pass
-                    jo = (g % FC2_JOBS) * FP + h
-                    self._fc2_out(
-                        ta,
-                        ka,
-                        cnt,
-                        jo,
-                        al,
-                        n,
-                        twl,
-                        gbuf + warp * (self.nb * 64),
-                        acc,
-                        base,
-                    )
-                    s += 1
+                    self._fc1_job(ta, cnt, gbuf, start, jb, alpha[e], gs2, (rq, rs))
+                    self._acc_free(base, ka)
+                    self._job_done(wfl + (v * JOB_FLAGS + jb) * 4, tag)
+                    s += FC1_STAGES
                     ka += 1
-            k += 1
+                elif c < n2:
+                    if cutlass.const_expr(self.shared):
+                        g = c - n1
+                        start, cnt = self._sinfo(g // FC2S_JOBS, sh[1])
+                        n = start + cutlass.min(lane, cnt - 1)
+                        twl = _ldg(sh[5] + Int64(n) * 4, Float32)
+                        cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
+                        ta = self._acc_wait(base, tl, ka)
+                        self._wait_staged(base, s + FC2S_STAGES - 1)
+                        self._fc2_out(
+                            ta,
+                            ka,
+                            cnt,
+                            g % FC2S_JOBS,
+                            Float32(1.0),
+                            n,
+                            twl,
+                            gbuf + warp * (self.nb * 64),
+                            acc,
+                            base,
+                        )
+                        s += FC2S_STAGES
+                        ka += 1
+                else:
+                    g = c - n2
+                    e, start, cnt = self._info(base, g // FC2_JOBS)
+                    al = alpha[self.geo.local_experts + e]
+                    n, p = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
+                    if cutlass.const_expr(self.lamport):
+                        twl = recast_val(
+                            _landed(land + self.sl.lw + Int64(p) * 4)[0], Float32
+                        )
+                    else:
+                        twl = _ldg(local + self.sl.w + Int64(p) * 4, Float32)
+                    cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
+                    for h in cutlass.range_constexpr(FP):
+                        ta = self._acc_wait(base, tl, ka)
+                        self._wait_staged(base, s)
+                        self._fc2_out(
+                            ta,
+                            ka,
+                            cnt,
+                            (g % FC2_JOBS) * FP + h,
+                            al,
+                            n,
+                            twl,
+                            gbuf + warp * (self.nb * 64),
+                            acc,
+                            base,
+                        )
+                        s += 1
+                        ka += 1
+                k += 1
+        return k, s, ka
+
+    @cute.jit
+    def _wait_staged(self, base, s):
+        """Epilogue warps: until stage `s`'s FC2 B operand is staged."""
+        staged = self._misc(base).iterator + (_M_STAGED + s % self.L.nstages)
+        while cute.arch.load(staged, Int32, sem="acquire", scope="cta") < s + 1:
+            pass
+
+    @cute.jit
+    def _job_done(self, flag, tag):
+        """Epilogue warps: the FC1 job's intermediates are out; release its
+        job flag."""
+        cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
+        if cute.arch.thread_idx()[0] == 0:
+            cute.arch.store(ptx.gptr(flag), tag, sem="release", scope="gpu")
+
+    @cute.jit
+    def _fc1_job(self, ta, cnt, gbuf, start, jb, a1, gs2, out):
+        """Epilogue warps: an FC1 job's SwiGLU intermediates from accumulator
+        `ta`: NVFP4 into `out` = (rq, rs), or bf16 into `out` (the shared
+        expert: unscaled, gate rows first)."""
+        tidx, _, _ = cute.arch.thread_idx()
+        warp = tidx // 32
+        # token groups of 4: warps 0-1 (rows 0-63) take the even ones, warps
+        # 2-3 (rows 64-127) the odd ones; slot c of gbuf holds the half of
+        # token c the other pair needs
+        gb = _smem(gbuf, self.L.gsz // 4)
+        odd = warp // 2
+        g = 1 - odd
+        while 4 * g < cnt:
+            x = umma.ld_acc(ta + 4 * g, 4)
+            for i in cutlass.range_constexpr(4):
+                gb[(4 * g + i) * 64 + tidx % 64] = x[i]
+            g += 2
+        cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
+        g = odd
+        while 4 * g < cnt:
+            x = umma.ld_acc(ta + 4 * g, 4)
+            if cutlass.const_expr(a1 is None):
+                hv = self._swiglu(x, g, gbuf, Float32(1.0), True)
+                self._fc1_out_bf16(hv, g, start, cnt, jb, out)
+            else:
+                hv = self._swiglu(x, g, gbuf, a1, False)
+                self._fc1_out(hv, g, start, cnt, jb, gs2, out[0], out[1])
+            g += 2
 
     @cute.jit
     def _acc_wait(self, base, tl, ka):
@@ -1166,14 +1572,15 @@ class TcGemm:
             )
 
     @cute.jit
-    def _fc1_out(self, v, g, gbuf, start, cnt, jb, a1, gs2, rq, rs):
-        """Epilogue warps: SwiGLU of intermediates `64 jb + tidx % 64` of
-        token group `g` (`v`: own rows, gbuf: the other half), NVFP4 into
-        the intermediates of the tokens' perm positions. The group's 4 tokens
-        run without branches so their shuffle and MUFU chains overlap."""
+    def _swiglu(self, v, g, gbuf, a1, gate_first: bool):
+        """Epilogue warps: SwiGLU of intermediate `tidx % 64` of token group
+        `g`'s 4 tokens (`v`: own rows, gbuf: the other half; rows 0-63 are up,
+        or gate with `gate_first`). The group's 4 tokens run without branches
+        so their shuffle and MUFU chains overlap."""
         tidx, _, _ = cute.arch.thread_idx()
-        lane = tidx % 32
         odd = tidx // 64
+        if cutlass.const_expr(gate_first):
+            odd = 1 - odd
         f = tidx % 64
         other = _smem(gbuf, self.L.gsz // 4, Float32)
         hv = []
@@ -1190,6 +1597,32 @@ class TcGemm:
             )
             sig = cute.arch.rcp_approx(Float32(1.0) + e)
             hv.append(gate * sig * up)
+        return hv
+
+    @cute.jit
+    def _fc1_out_bf16(self, hv, g, start, cnt, jb, out):
+        """Epilogue warps: intermediates `64 jb + tidx % 64` of token group
+        `g` (`_swiglu`) as bf16 into the tokens' rows of `out`."""
+        tidx, _, _ = cute.arch.thread_idx()
+        f = tidx % 64
+        for i in cutlass.range_constexpr(4):
+            hn = cute.arch.shuffle_sync_down(hv[i], 1)
+            if tidx % 2 == 0 and 4 * g + i < cnt:
+                cute.arch.store(
+                    ptx.gptr(
+                        out + (Int64(start + 4 * g + i) * INTER + jb * 64 + f) * 2
+                    ),
+                    Int32(cvt.fp32x2_to_bf16x2(hv[i], hn)),
+                )
+
+    @cute.jit
+    def _fc1_out(self, hv, g, start, cnt, jb, gs2, rq, rs):
+        """Epilogue warps: intermediates `64 jb + tidx % 64` of token group
+        `g` (`_swiglu`), NVFP4 into the intermediates of the tokens' perm
+        positions."""
+        tidx, _, _ = cute.arch.thread_idx()
+        lane = tidx % 32
+        f = tidx % 64
         amaxs = [cute.math.absf(h) for h in hv]
         for o in cutlass.range_constexpr(4):
             amaxs = [
@@ -1272,3 +1705,12 @@ class TcGemm:
                 )
             r += 1
         cute.arch.sync_warp()
+
+
+def shared_tensor_maps(w13, w2):
+    """TMA descriptors of the bf16 shared expert's w13 (gate rows, then up
+    rows) and w2, as bytes, for `TcGemm`."""
+    return (
+        umma.sw64_tensor_map(w13, ROWS // 2, KC // 128, halves=2),
+        umma.sw64_tensor_map(w2, ROWS, KC // 128),
+    )

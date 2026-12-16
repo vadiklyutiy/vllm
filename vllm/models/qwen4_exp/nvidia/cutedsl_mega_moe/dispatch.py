@@ -103,11 +103,16 @@ class DispatchSort:
         sort: bool = True,
         lamport_rows: int = 0,
         routes: bool = False,
+        shared_gate: bool = False,
     ):
         self.cap = cap
         self.geo = geo
         self.num_ctas = num_ctas
         self.pdl = pdl
+        # One GPU: each token's warp also writes the shared expert's gate,
+        # sigmoid(row . wg), to `sg` for TcGemm.
+        self.shared_gate = shared_gate
+        assert not shared_gate or (geo.num_ranks == 1 and not lamport_rows)
         # Each token's warp routes it from its bf16 router logits at `ids`
         # (softmax top-k, renormalized; no experts for the rows flagged in the
         # DP padding mask at `w`, if any) instead of reading its top-k ids and
@@ -173,10 +178,14 @@ class DispatchSort:
         peers: Int64,
         rank: Int32,
         lws: Int64,
+        wg: Int64,
+        sg: Int64,
         stream: cuda.CUstream,
     ):
+        """`wg`, `sg` (with `shared_gate`): the shared expert's bf16 gate
+        weights and the tokens' gates."""
         # dynamic smem: the DSL sums the kernel's SmemAllocator allocations
-        self.kernel(hs, out, ids, w, m, gs_ptr, peers, rank, lws).launch(
+        self.kernel(hs, out, ids, w, m, gs_ptr, peers, rank, lws, wg, sg).launch(
             grid=[self.num_ctas, 1, 1],
             block=[self.threads, 1, 1],
             stream=stream,
@@ -195,11 +204,13 @@ class DispatchSort:
         peers: Int64,
         rank: Int32,
         lws: Int64,
+        wg: Int64,
+        sg: Int64,
     ):
         if cutlass.const_expr(self.lamport_rows > 0):
             self._lamport(hs, ids, w, m, gs_ptr, peers, rank, lws)
         else:
-            self._exchange(hs, out, ids, w, m, gs_ptr, peers, rank, lws)
+            self._exchange(hs, out, ids, w, m, gs_ptr, peers, rank, lws, wg, sg)
 
     @cute.jit
     def _exchange(
@@ -213,6 +224,8 @@ class DispatchSort:
         peers: Int64,
         rank: Int32,
         lws: Int64,
+        wg: Int64,
+        sg: Int64,
     ):
         sl, ll = self.sl, self.ll
         cap = self.cap
@@ -327,6 +340,10 @@ class DispatchSort:
                 if cutlass.const_expr(count):
                     if my_id >= 0:
                         ptx.atom_add_shared(s_send + my_id * 4, 1)
+            if cutlass.const_expr(self.shared_gate):
+                g = _gate(raw, wg, lane)
+                if lane == 0:
+                    ptx.st_b32(sg + Int64(t) * 4, recast_val(g, Int32))
             dst_rank = Int32(self.geo.num_ranks)
             if lane < TOPK:
                 dst_rank = my_id // self.geo.local_experts
@@ -1273,6 +1290,25 @@ def _quantize(raw, gs, inv_gs, s_row, lane, canonical: bool):
             p1 = _plus_zero(p1)
         ptx.sts_v2(s_row + b * 8, p0, p1)
         ptx.sts_u8(s_row + X_BYTES + b, sf)
+
+
+@cute.jit
+def _gate(raw, wg, lane):
+    """sigmoid(row . wg) of a bf16 row (one warp; `raw` as for `_quantize`)
+    and the bf16 vector `wg`, on every lane."""
+    acc = Float32(0.0)
+    for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
+        b = lane + 32 * j
+        for h in cutlass.range_constexpr(2):
+            wv = ptx_mem.ld_global_v4(wg + b * 32 + h * 16, nc=True)
+            for i in cutlass.range_constexpr(4):
+                x0, x1 = cvt.bf16x2_to_fp32x2(Uint32(raw[2 * j + h][i]))
+                w0, w1 = cvt.bf16x2_to_fp32x2(Uint32(wv[i]))
+                acc = acc + x0 * w0 + x1 * w1
+    for o in cutlass.range_constexpr(5):
+        acc = acc + cute.arch.shuffle_sync_bfly(acc, 1 << o)
+    e = cute.math.exp2(acc * Float32(-LOG2E), fastmath=True)
+    return cute.arch.rcp_approx(Float32(1.0) + e)
 
 
 @cute.jit

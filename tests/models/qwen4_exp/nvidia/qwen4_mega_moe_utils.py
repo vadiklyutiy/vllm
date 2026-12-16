@@ -21,6 +21,7 @@ from vllm.distributed.parallel_state import (
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory, MoERunner
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     nvfp4_swizzled_scale_to_cutedsl_mma_view,
@@ -29,9 +30,11 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
 )
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.adapter import Qwen4MegaMoELayer
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import (
     Qwen4MegaMoEExpertsMonolithic,
+    offer_shared_expert,
 )
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import prepare_weights_
 from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
@@ -144,8 +147,26 @@ def load_experts(layer: MoERunner, experts: RandomExperts) -> None:
         load("w2_weight_scale_2", expert.w2_scale_2, "w2")
 
 
-def make_layer(index: int, device: torch.device, experts: RandomExperts) -> MoERunner:
-    """MoE layer `index` of a ModelOpt NVFP4 model, loaded from `experts`."""
+def make_shared_expert(seed: int, device: torch.device) -> Qwen3MoeMLP:
+    """A random sigmoid-gated bf16 shared expert, as Qwen3Next builds it."""
+    generator = torch.Generator(device=device).manual_seed(seed)
+    gate = ReplicatedLinear(HIDDEN, 1, bias=False, quant_config=None, prefix="gate")
+    mlp = Qwen3MoeMLP(
+        HIDDEN, INTER, "silu", expert_gate=gate, disable_tp=True, prefix="shared"
+    ).to(device=device, dtype=torch.bfloat16)
+    for linear in (mlp.gate_up_proj, mlp.down_proj, gate):
+        linear.weight.data.normal_(0.0, 0.05, generator=generator)
+    return mlp
+
+
+def make_layer(
+    index: int,
+    device: torch.device,
+    experts: RandomExperts,
+    shared_expert: torch.nn.Module | None = None,
+) -> MoERunner:
+    """MoE layer `index` of a ModelOpt NVFP4 model, loaded from `experts`;
+    `shared_expert` is offered to the layer before its weights are bound."""
     with torch.device(device):
         layer = FusedMoEFactory(
             num_experts=NUM_EXPERTS,
@@ -163,6 +184,8 @@ def make_layer(index: int, device: torch.device, experts: RandomExperts) -> MoER
         )
         record_metadata_for_reloading(layer)
     load_experts(layer, experts)
+    if shared_expert is not None:
+        offer_shared_expert(layer, shared_expert)
     layer.routed_experts.quant_method.process_weights_after_loading(
         layer.routed_experts
     )

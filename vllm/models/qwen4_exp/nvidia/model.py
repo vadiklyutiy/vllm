@@ -94,6 +94,7 @@ from ..common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
 )
+from .cutedsl_mega_moe.experts import fused_shared_expert, offer_shared_expert
 from .deepgemm_mega_moe import Qwen4ExpMegaMoeBlock
 from .hyperconnection import (
     BlockOutput,
@@ -210,6 +211,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 and not envs.is_set("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD")
                 else envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
             )
+            offer_shared_expert(self.experts, self.shared_expert)
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
             # SP then slices the result to avoid summing shared outputs again via RS.
@@ -255,6 +257,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     ) -> BlockOutput:
         if not self.defer_shared_add:
             return super().forward(hidden_states, already_sequence_parallel)
+        if fused_shared_expert(self.experts, hidden_states.shape[0]):
+            return self.experts(
+                hidden_states=hidden_states, router_logits=hidden_states
+            )
 
         stream = self._shared_stream
         if hidden_states.shape[0] > self._shared_stream_max_tokens:

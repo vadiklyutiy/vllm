@@ -6,6 +6,7 @@ addresses."""
 
 import functools
 
+import cuda.bindings.driver as cuda
 import cutlass.memory
 import torch
 from cutlass._mlir.dialects import llvm
@@ -41,6 +42,11 @@ def instr_desc_nvf4(n: int) -> int:
     return (1 << 7) | (1 << 10) | ((n >> 3) << 17) | (8 << 24)
 
 
+def instr_desc_bf16(n: int) -> int:
+    """kind::f16: BF16 A and B, F32 accumulator, M = 128."""
+    return (1 << 4) | (1 << 7) | (1 << 10) | ((n >> 3) << 17) | (8 << 24)
+
+
 @dsl_user_op
 def ld_acc(taddr, n: int, *, loc=None, ip=None):
     """Warp: `n` f32 columns of its 32 TMEM lanes (as i32 bits)."""
@@ -55,6 +61,36 @@ def ld_acc(taddr, n: int, *, loc=None, ip=None):
         ip,
     )
     return ptx._unpack(res, n, loc, ip)
+
+
+@dsl_user_op
+def tma_3d(dst, tmap, x, y, z, mbar, *, loc=None, ip=None):
+    args = [ptx._i32(dst, loc, ip), ptx._i64(tmap, loc, ip)]
+    args += [ptx._i32(v, loc, ip) for v in (x, y, z, mbar)]
+    ptx._asm(
+        None,
+        args,
+        "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes"
+        " [$0], [$1, {$2, $3, $4}], [$5];",
+        "r,l,r,r,r,r,~{memory}",
+        loc,
+        ip,
+    )
+
+
+@dsl_user_op
+def tma_4d(dst, tmap, x, y, z, w, mbar, *, loc=None, ip=None):
+    args = [ptx._i32(dst, loc, ip), ptx._i64(tmap, loc, ip)]
+    args += [ptx._i32(v, loc, ip) for v in (x, y, z, w, mbar)]
+    ptx._asm(
+        None,
+        args,
+        "cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes"
+        " [$0], [$1, {$2, $3, $4, $5}], [$6];",
+        "r,l,r,r,r,r,r,~{memory}",
+        loc,
+        ip,
+    )
 
 
 def sw64_tiles_(w: torch.Tensor, inverse: bool = False) -> None:
@@ -76,3 +112,38 @@ def sw64_tiles_(w: torch.Tensor, inverse: bool = False) -> None:
         else:
             t = part.view(rows).transpose(2, 3)[:, :, :, r, unit]
         part.copy_(t.reshape(part.shape))
+
+
+def sw64_tensor_map(w, rows_box: int, chunks_box: int, halves: int = 1):
+    """Device copy of a TMA descriptor of the K-major rows of `w` (`[...,
+    rows, K bytes]`): boxes of `chunks_box` 64 B K chunks x `rows_box` rows,
+    stored chunk-major with the 64 B swizzle (the UMMA SW64 K-major layout,
+    8-row atoms 512 B apart). `halves` = 2: 4D, a box takes `rows_box` rows
+    of each half of the rows (gate, then up), the halves adjacent per
+    chunk."""
+    kb = w.shape[-1]
+    rows = w.numel() // kb // halves
+    dims = [64, rows] + [halves] * (halves > 1) + [kb // 64]
+    strides = [kb] + [rows * kb] * (halves > 1) + [64]
+    box = [64, rows_box] + [halves] * (halves > 1) + [chunks_box]
+    err, tmap = cuda.cuTensorMapEncodeTiled(
+        cuda.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        len(dims),
+        w.data_ptr(),
+        [cuda.cuuint64_t(d) for d in dims],
+        [cuda.cuuint64_t(s) for s in strides],
+        [cuda.cuuint32_t(b) for b in box],
+        [cuda.cuuint32_t(1)] * len(dims),
+        cuda.CUtensorMapInterleave.CU_TENSOR_MAP_INTERLEAVE_NONE,
+        cuda.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B,
+        cuda.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+        cuda.CUtensorMapFloatOOBfill.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+    )
+    if err != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuTensorMapEncodeTiled failed: {err}")
+    words = [int(x) for x in tmap.opaque]
+    return torch.tensor(
+        [x - (1 << 64) if x >= 1 << 63 else x for x in words],
+        dtype=torch.int64,
+        device=w.device,
+    )

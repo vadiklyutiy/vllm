@@ -13,6 +13,8 @@ which routes the tokens from their router logits.
   less accurate than the stock MoE beyond twice that bound.
 - `test_no_compile_after_warmup`: after the layer's warmup a step at those
   sizes compiles no kernel, and every rank compiled the same kernels.
+- `test_shared_expert` (one GPU): the offered bf16 shared expert joins the
+  output at TcGemm's shared-expert switch points, against float32.
 - `test_race_stress`: CUDA graphs of back-to-back steps of mixed sizes, one
   rank delayed before or slowed during a step, replayed in random order and
   checked against the same steps run one at a time.
@@ -22,6 +24,7 @@ block scales and `weight_scale_2`, never from the kernel-format weights, and
 only over the experts the routing selects.
 """
 
+import dataclasses
 import math
 import random
 from collections.abc import Generator
@@ -42,12 +45,14 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
     logits_routing_to,
     make_flashinfer_reference,
     make_layer,
+    make_shared_expert,
     mega_moe_of,
     route,
 )
 from vllm import _custom_ops as ops
 from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import fused_shared_expert
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import get_workspace
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
@@ -73,6 +78,10 @@ TAU_BF16 = 8e-3
 TAU_PAIR = math.sqrt(2.0) * TAU_BF16
 # >= 7x the kernel's relative error of a SwiGLU output, in E2M1 grid units
 DELTA = 2e-5
+# Shared expert vs its float32 reference, relative to its norm: bf16
+# intermediates and output (~2.3e-3 each), plus the two steps' routed sums
+# differing by up to TAU_PAIR of theirs (about the shared expert's size here).
+TAU_SHARED = 2.5e-2
 
 # max / mean expert load of the skewed routing (FlashInfer's MoE benchmarks)
 SKEW = 19.0
@@ -423,6 +432,47 @@ def _no_compile_after_warmup(env: dict[str, str], world_size: int, port: int | N
         _assert_on_every_rank(failures)
 
 
+def _shared_expert(env: dict[str, str], world_size: int, port: int | None):
+    """One GPU: the layer's output includes the offered shared expert exactly
+    for SHARED_MIN..SHARED_MAX tokens, and then differs from the routed-only
+    output by the shared expert (float32 reference)."""
+    with dep_rank(env, port, CAPACITY) as vllm_config:
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        mlp = make_shared_expert(77, device)
+        layer = make_layer(0, device, RandomExperts(1000, device), shared_expert=mlp)
+        workspace = get_workspace(get_ep_group().device_group, CAPACITY, device)
+        tuning = workspace.tuning
+        lo, hi = tuning.shared_min, tuning.shared_max
+        failures: list[str] = []
+
+        def step(x, logits, shared_max):
+            workspace.tuning = dataclasses.replace(tuning, shared_max=shared_max)
+            workspace._variants.clear()
+            with set_forward_context(None, vllm_config, num_tokens=x.shape[0]):
+                out = layer(x, logits).float()
+            workspace.tuning = tuning
+            workspace._variants.clear()
+            return out
+
+        for m in sorted({1, lo - 1, lo, (lo + hi) // 2, hi, hi + 1}):
+            x, logits = _uniform(m, 31 * m, device)
+            fused = fused_shared_expert(layer, m)
+            if fused != (lo <= m <= hi):
+                failures.append(f"{m} tokens: fused {fused}")
+            out, routed = step(x, logits, hi), step(x, logits, 0)
+            xf = x.float()
+            h = xf @ mlp.gate_up_proj.weight.float().T
+            shared = torch.sigmoid(xf @ mlp.expert_gate.weight.float().T) * (
+                (torch.nn.functional.silu(h[:, :INTER]) * h[:, INTER:])
+                @ mlp.down_proj.weight.float().T
+            )
+            diff, want = out - routed, shared if fused else torch.zeros_like(shared)
+            error = (diff - want).norm() / shared.norm()
+            if not error < TAU_SHARED:
+                failures.append(f"{m} tokens: shared expert error {error:.2e}")
+        _assert_on_every_rank(failures)
+
+
 def _stress_hints(workspace) -> list[int]:
     tuning = workspace.tuning
     tc = tuning.tc_max
@@ -524,6 +574,12 @@ def test_no_compile_after_warmup(ep: int):
     compiled by the warmup, so no CUDA graph capture or serving step
     compiles."""
     _run(_no_compile_after_warmup, ep)
+
+
+@requires_sm100
+def test_shared_expert():
+    """One GPU: TcGemm runs the offered shared expert at its switch points."""
+    _run(_shared_expert, 1)
 
 
 @requires_sm100

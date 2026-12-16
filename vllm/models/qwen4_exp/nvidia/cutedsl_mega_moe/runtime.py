@@ -43,7 +43,7 @@ from .layout import (
     SymmLayout,
 )
 from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
-from .tc_gemm import TcGemm, job_flag_words
+from .tc_gemm import TcGemm, job_flag_words, shared_flag_words
 from .tc_gemm import max_tokens as tc_limit
 from .umma import sw64_tiles_
 from .variants import TC_OWN_HINTS, Variants, default_tuning, select_variants
@@ -94,6 +94,11 @@ class Qwen4MegaMoEWeights:
     fc2_alpha: torch.Tensor
     a1_gscale: torch.Tensor
     a2_gscale: torch.Tensor
+    # one GPU: the layer's bf16 shared expert, run by TcGemm up to SHARED_MAX
+    # tokens: TMA descriptors of its w13 [2 INTER, HIDDEN] (gate rows, then
+    # up rows) and w2 [HIDDEN, INTER] (`tc_gemm.shared_tensor_maps`) and its
+    # gate's weights [HIDDEN]
+    shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 
 class Qwen4MegaMoEWorkspace:
@@ -189,6 +194,15 @@ class Qwen4MegaMoEWorkspace:
             dtype=torch.int32,
             device=device,
         )
+        # TcGemm's shared expert (up to SHARED_MAX <= TC_MAX tokens): the
+        # tokens' gates, bf16 intermediates and FC1 job flags
+        self.shared_gates = torch.empty(self.cap, dtype=torch.float32, device=device)
+        self.shared_inter = torch.empty(
+            self._tc_tokens, INTER, dtype=torch.bfloat16, device=device
+        )
+        self.shared_flags = torch.zeros(
+            shared_flag_words(self._tc_tokens), dtype=torch.int32, device=device
+        )
         self._num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         self._pusher = DispatchPush(self.cap, geo, _PUSH_CTAS, _STREAM_GROUP)
         # Combine slot of this rank on each home rank: comb[rank][t]; FC2
@@ -230,7 +244,9 @@ class Qwen4MegaMoEWorkspace:
             kernel = DispatchSort(self.cap, self.geo, num_ctas, **variant)
             z64, z32 = Int64(0), Int32(0)
             fn = cute.compile(
-                kernel, z64, z64, z64, z64, z32, z64, z64, z32, z64, current_cu_stream()
+                kernel,
+                *(z64, z64, z64, z64, z32, z64, z64, z32, z64, z64, z64),
+                current_cu_stream(),
             )
             self._dispatch_fns[key] = fn
         return fn
@@ -330,12 +346,17 @@ class Qwen4MegaMoEWorkspace:
         own_hint: int,
         lamport: bool,
         acc: torch.Tensor,
+        hs: torch.Tensor,
+        shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
     ):
         """`own_hint` > 0: TcGemm builds its tables from the received routing
         of up to that many tokens per source; then DispatchSort launches it at
         its start and it waits for the exchange itself (`lamport`: polls the
-        Lamport dispatch's landing rows). It sums the routed rows into
-        `acc`."""
+        Lamport dispatch's landing rows). It sums the routed rows into `acc`
+        (with `w`'s `shared` expert: also its rows of the token rows `hs`)."""
+        smaps = [Int64(0)] * 2
+        if shared is not None:
+            smaps = [Int64(t.data_ptr()) for t in shared[:2]]
         args = [
             Int64(self.buf.data_ptr()),
             Int32(self.rank),
@@ -352,8 +373,14 @@ class Qwen4MegaMoEWorkspace:
             Int64(self.inter_sf.data_ptr()),
             Int64(self.tc_job_flags.data_ptr()),
             Int64(self.tc_flags.data_ptr()),
+            Int64(hs.data_ptr()),
+            Int32(hs.shape[0]),
+            *smaps,
+            Int64(self.shared_inter.data_ptr()),
+            Int64(self.shared_gates.data_ptr()),
+            Int64(self.shared_flags.data_ptr()),
         ]
-        key = (evict_first, own_hint, lamport)
+        key = (evict_first, own_hint, lamport, shared is not None)
         fn = self._tc_fns.get(key)
         if fn is None:
             k = TcGemm(
@@ -364,6 +391,7 @@ class Qwen4MegaMoEWorkspace:
                 own_hint=min(own_hint, self.cap),
                 evict_first=evict_first,
                 lamport=lamport,
+                shared=shared is not None,
             )
             fn = self._tc_fns[key] = cute.compile(k, *args, current_cu_stream())
         fn(*args, current_cu_stream())
@@ -383,7 +411,9 @@ class Qwen4MegaMoEWorkspace:
         the kernel variants, which all ranks must agree on). With the bf16
         `router_logits` instead of `topk_ids` and `topk_weights`, DispatchSort
         routes each token (softmax top-k, renormalized; no experts for the
-        rows `padding` flags) and leaves the ids in `self.topk_ids`."""
+        rows `padding` flags) and leaves the ids in `self.topk_ids`. The
+        output includes `w`'s shared expert if the variants' `shared` is
+        set."""
         m = hidden_states.shape[0]
         hint = num_tokens_hint if num_tokens_hint is not None else m
         if not m <= hint <= self.cap:
@@ -412,10 +442,12 @@ class Qwen4MegaMoEWorkspace:
         hs = hidden_states.contiguous()
         v = self.variants(hint)
         # One GPU: DispatchSort zeroes the output rows, TcGemm / FC2 sum the
-        # routed rows straight into them and the Combine only advances the
-        # epoch.
+        # routed rows straight into them; after FC2 the Combine only advances
+        # the epoch, TcGemm advances it itself.
         one_gpu = self.geo.num_ranks == 1
         acc = output[:m] if one_gpu else self.acc
+        shared = w.shared if v.shared else None
+        wg = 0 if shared is None else shared[2].data_ptr()
         disp = self._dispatch_kernel(
             self._ctas(v.small_dispatch, v.few_ctas),
             pdl=not v.stream,
@@ -428,17 +460,7 @@ class Qwen4MegaMoEWorkspace:
             sort=not v.own_tables,
             lamport_rows=v.lamport_rows,
             routes=routes,
-        )
-        comb = self._combine_kernel(
-            self._ctas(v.small_combine or one_gpu, v.few_ctas or one_gpu),
-            dyn=v.dyn,
-            direct_write_home_rank=v.direct,
-            chunked=v.chunked,
-            num_chunks=self.tuning.num_chunks,
-            reduce_warps=self.tuning.reduce_warps,
-            reduce_split=v.reduce_split,
-            lamport=v.lamport,
-            lamport_rows=v.lamport_rows,
+            shared_gate=shared is not None,
         )
         disp(
             Int64(hs.data_ptr()),
@@ -450,13 +472,31 @@ class Qwen4MegaMoEWorkspace:
             Int64(self.peers.data_ptr()),
             Int32(self.rank),
             Int64(self.lws.data_ptr()),
+            Int64(wg),
+            Int64(self.shared_gates.data_ptr()),
             current_cu_stream(),
         )
         if v.tc:
-            self._tc(w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0, acc)
+            self._tc(
+                w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0, acc, hs, shared
+            )
+            if one_gpu:
+                # TcGemm advanced the epoch
+                return output
         else:
             self._fc1(w, v.stream, v.evict_first, v.pair, v.sfa_warp, v.early_trigger)
             self._fc2(w, v, acc)
+        comb = self._combine_kernel(
+            self._ctas(v.small_combine or one_gpu, v.few_ctas or one_gpu),
+            dyn=v.dyn,
+            direct_write_home_rank=v.direct,
+            chunked=v.chunked,
+            num_chunks=self.tuning.num_chunks,
+            reduce_warps=self.tuning.reduce_warps,
+            reduce_split=v.reduce_split,
+            lamport=v.lamport,
+            lamport_rows=v.lamport_rows,
+        )
         comb(
             Int64(output.data_ptr()),
             Int64(comb_ids),

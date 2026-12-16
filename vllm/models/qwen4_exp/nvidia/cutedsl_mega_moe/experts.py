@@ -6,6 +6,7 @@ tokens itself, and as a modular one on vLLM's top-k routing (with EPLB)."""
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -28,6 +29,21 @@ from .adapter import (
 from .deployment import SUPPORTED_QUANT_KEYS
 
 
+def offer_shared_expert(moe: torch.nn.Module, mlp: torch.nn.Module) -> None:
+    """One GPU: let the qwen4_mega_moe kernels of the MoE runner `moe` run
+    the block's sigmoid-gated bf16 shared `mlp` (`fused_shared_expert` tells
+    the block when). Kept out of the layer's submodules."""
+    if get_ep_group().world_size == 1:
+        moe.routed_experts._qwen4_shared_expert = (mlp,)
+
+
+def fused_shared_expert(moe: torch.nn.Module, num_tokens: int) -> bool:
+    """Whether the MoE runner `moe`'s output includes the offered shared
+    expert for `num_tokens` tokens."""
+    mega_moe = getattr(moe.routed_experts, "_qwen4_mega_moe", None)
+    return mega_moe is not None and mega_moe.fuses_shared(num_tokens)
+
+
 def _bind(
     experts: mk.FusedMoEExperts, layer: torch.nn.Module, routes: bool
 ) -> Qwen4MegaMoELayer:
@@ -37,7 +53,8 @@ def _bind(
     w13 and w2 then go in place into the SW64 tiles the megakernel reads
     (`prepare_weights_`). As for `FLASHINFER_CUTEDSL`, the input scales are
     folded into the alphas. The first layer of a workspace also compiles every
-    kernel variant of its routing mode (`routes`: on router logits).
+    kernel variant of its routing mode (`routes`: on router logits). The block
+    may offer its shared MLP for TcGemm to run (`offer_shared_expert`).
 
     A weight reload processes fresh tensors on a new experts object and then
     copies them into the layer's original storage, which the layer's first
@@ -52,9 +69,10 @@ def _bind(
     prepare_weights_(layer.w13_weight.data, layer.w2_weight.data)
     mega_moe = getattr(layer, "_qwen4_mega_moe", None)
     if mega_moe is None:
+        (shared_expert,) = getattr(layer, "_qwen4_shared_expert", (None,))
         mega_moe = Qwen4MegaMoELayer(
             experts.moe_config,
-            qwen4_mega_moe_weights(layer, experts.quant_config),
+            qwen4_mega_moe_weights(layer, experts.quant_config, shared_expert),
             routes,
         )
         mega_moe.warmup()
