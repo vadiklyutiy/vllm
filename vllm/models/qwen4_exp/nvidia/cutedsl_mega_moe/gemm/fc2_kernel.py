@@ -48,7 +48,8 @@ output with a bulk bf16 reduce-add.
 Warps: 0-3 epilogue (TMEM -> registers -> smem -> bulk reduce), 4 MMA
 (tcgen05.mma block-scaled, scale factors copied smem -> TMEM), 5 TMA loads (A
 and its scales multicast across the cluster's N CTAs; B by bulk copies), 6
-tile scheduler, 7 per-row finalize metadata loader. Tiles from
+tile scheduler, 7 per-row finalize metadata loader; with `register_reduce`,
+8-11 reduce the rows the epilogue stages in smem. Tiles from
 num_non_exiting_tiles on are not scheduled and rows past a tile's mn_limit are
 not written.
 """
@@ -71,6 +72,10 @@ from .utils import blk_reduce_bf16, prefetch_b_tile, red_add_bf16x2_v4
 # (no cutlass.__version__); the vendored copy requires a newer DSL instead.
 if not hasattr(cutlass, "__version__"):
     raise ImportError("qwen4_mega_moe GEMM kernels require nvidia-cutlass-dsl >= 4.4")
+
+# register_reduce: columns per staged chunk (rows of 128 B, one reduce
+# instruction per 4 rows)
+_CHUNK_COLS = 64
 
 
 class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
@@ -116,9 +121,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # combine slot (dst_base[src] + t * row_bytes) instead of reduced into
         # `out`. rlocal[row] holds the row's local expert count.
         self.direct_write_home_rank = direct_write_home_rank
-        # Each epilogue warp reads whole tile rows back from smem and reduces
-        # them with 16 B atomics, instead of a bulk reduce per row that the
-        # next tile must wait out before reusing the staging smem.
+        # The epilogue stages each tile in a ring of 64-column chunks that
+        # four reduce warps add into the token rows with 16 B atomics, so the
+        # reduce (bound by the SM's write rate) overlaps the next tiles,
+        # instead of a bulk reduce per row that the next tile must wait out
+        # before reusing the staging smem.
         self.register_reduce = register_reduce
         assert not (register_reduce and direct_write_home_rank)
         # With the B runs and the register reduce (one GPU), the output rows
@@ -138,6 +145,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.tma_warp_id = 5
         self.sched_warp_id = 6
         self.meta_load_warp_id = 7
+        self.reduce_warp_id = (8, 9, 10, 11) if register_reduce else ()
         self.threads_per_warp = 32
         self.threads_per_cta = self.threads_per_warp * len(
             (
@@ -146,6 +154,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 self.tma_warp_id,
                 self.sched_warp_id,
                 self.meta_load_warp_id,
+                *self.reduce_warp_id,
             )
         )
         self.threads_wo_sched = self.threads_per_warp * len(
@@ -154,6 +163,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 self.mma_warp_id,
                 self.tma_warp_id,
                 self.meta_load_warp_id,
+                *self.reduce_warp_id,
             )
         )
 
@@ -301,6 +311,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.num_smem_capacity,
             self.occupancy,
             self.resident_b_k_tiles,
+            self.register_reduce,
         )
 
         # Compute A/B/C/Scale shared memory layout
@@ -338,6 +349,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 self.cta_tile_shape_mnk[0] * (self.cta_tile_shape_mnk[1] + 8),
             ),
         )
+        # register_reduce: sC holds a ring of one tile's chunks of 128 rows x
+        # _CHUNK_COLS, rows of 128 B with their 16 B vectors XOR-swizzled by
+        # the row
+        self.num_chunk_stage = self.cta_tile_shape_mnk[1] // _CHUNK_COLS
 
         sf_atom_mn = 32
 
@@ -545,6 +560,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 cutlass.Int64, self.num_tile_stage * 2
             ]
             meta_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_meta_stage * 2]
+            chunk_mbar_ptr: cute.struct.MemRange[
+                cutlass.Int64, self.num_chunk_stage * 2
+            ]
             tmem_holding_buf: cutlass.Int32
             # (MMA, MMA_M, MMA_K, STAGE)
             sA: cute.struct.Align[
@@ -823,14 +841,15 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             consumer_group=tile_info_pipeline_consumer_group,
         )
 
-        # Initialize metadata pipeline (meta loader warp -> epilogue warps)
+        # Initialize metadata pipeline (meta loader warp -> epilogue and
+        # reduce warps)
         meta_pipeline_producer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
             self.threads_per_warp * 1,
         )
         meta_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
-            self.threads_per_warp * len(self.epilog_warp_id),
+            self.threads_per_warp * len((*self.epilog_warp_id, *self.reduce_warp_id)),
         )
         meta_pipeline = pipeline.PipelineAsync.create(
             barrier_storage=storage.meta_mbar_ptr.data_ptr(),
@@ -838,6 +857,19 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             producer_group=meta_pipeline_producer_group,
             consumer_group=meta_pipeline_consumer_group,
         )
+        # register_reduce: staged chunks (epilogue warps -> reduce warps)
+        chunk_pipeline = meta_pipeline
+        if cutlass.const_expr(self.register_reduce):
+            chunk_pipeline = pipeline.PipelineAsync.create(
+                barrier_storage=storage.chunk_mbar_ptr.data_ptr(),
+                num_stages=self.num_chunk_stage,
+                producer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, 32 * len(self.epilog_warp_id)
+                ),
+                consumer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, 32 * len(self.reduce_warp_id)
+                ),
+            )
 
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
@@ -1712,6 +1744,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tiled_copy_r2s, tRS_rC, tRS_sC = self.epilog_smem_copy_and_partition(
                 epi_tidx, tTR_rC, sC, tiled_copy_t2r
             )
+            # register_reduce: this thread's row of chunk slot 0
+            staged_row = sC.iterator.toint() + epi_tidx * (_CHUNK_COLS * 2)
+            chunk_producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self.num_chunk_stage
+            )
 
             acc_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.num_acc_stage
@@ -1800,25 +1837,34 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     acc_vec = tTR_rAcc.load()
                     acc_vec_final = meta_scale * acc_vec
 
-                    tRS_rC.store(acc_vec_final.to(self.out_dtype))
-                    if is_valid_row:
-                        cute.copy(
-                            tiled_copy_r2s,
-                            tRS_rC,
-                            tRS_sC[(None, None, real_subtile_idx, None)],
+                    if cutlass.const_expr(self.register_reduce):
+                        # this subtile is half of a chunk
+                        if subtile_idx % 2 == 0:
+                            chunk_pipeline.producer_acquire(chunk_producer_state)
+                        tTR_rC.store(acc_vec_final.to(self.out_dtype))
+                        words = cute.recast_tensor(tTR_rC, cutlass.Int32)
+                        chunk_row = staged_row + chunk_producer_state.index * (
+                            self.cta_tile_shape_mnk[0] * _CHUNK_COLS * 2
                         )
+                        for q in cutlass.range_constexpr(4):
+                            vec = (real_subtile_idx % 2) * 4 + q
+                            ptx.sts_v4(
+                                chunk_row + (vec ^ (epi_tidx % 8)) * 16,
+                                *(words[4 * q + i] for i in range(4)),
+                            )
+                        if subtile_idx % 2 == 1:
+                            chunk_pipeline.producer_commit(chunk_producer_state)
+                            chunk_producer_state.advance()
+                    else:
+                        tRS_rC.store(acc_vec_final.to(self.out_dtype))
+                        if is_valid_row:
+                            cute.copy(
+                                tiled_copy_r2s,
+                                tRS_rC,
+                                tRS_sC[(None, None, real_subtile_idx, None)],
+                            )
 
-                if cutlass.const_expr(self.register_reduce):
-                    self._reduce_rows(
-                        sC,
-                        out,
-                        sMetaTokenIdx,
-                        meta_consumer_state.index,
-                        tile_m_start,
-                        tile_info,
-                        epi_tidx,
-                    )
-                else:
+                if cutlass.const_expr(not self.register_reduce):
                     self._bulk_reduce_rows(
                         sC,
                         out,
@@ -1863,6 +1909,23 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
+
+        #
+        # Specialized reduce warps
+        #
+        if cutlass.const_expr(self.register_reduce):
+            if warp_idx > self.meta_load_warp_id:
+                self._reduce_tiles(
+                    sInfo,
+                    tile_info_pipeline,
+                    meta_pipeline,
+                    chunk_pipeline,
+                    sMetaTokenIdx,
+                    sC,
+                    out,
+                    warp_idx - self.meta_load_warp_id - 1,
+                    tidx % self.threads_per_warp,
+                )
 
         cute.arch.griddepcontrol_launch_dependents()
         # qwen4_mega_moe, one GPU: no Combine follows; CTA 0 advances the
@@ -1960,33 +2023,86 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             ),
         )
 
-    def _reduce_rows(
-        self, sC, out, sMetaTokenIdx, meta_index, tile_m_start, tile_info, epi_tidx
+    @cute.jit
+    def _reduce_tiles(
+        self,
+        sInfo,
+        tile_info_pipeline,
+        meta_pipeline,
+        chunk_pipeline,
+        sMetaTokenIdx,
+        sC,
+        out,
+        warp,
+        lane,
     ):
-        """Epilogue warps: the tile's valid rows (in smem `sC`) into their
-        token rows of `out`, one row per warp step: 32 lanes x 16 B (the 256
-        bf16 columns) with bf16x2 atomics."""
-        self.epilog_sync_barrier.arrive_and_wait()
-        warp = epi_tidx // self.threads_per_warp
-        lane = epi_tidx % self.threads_per_warp
-        nw = len(self.epilog_warp_id)
-        coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
+        """Reduce warps: the valid rows of each staged chunk into their token
+        rows of `out` with 16 B bf16x2 atomics, 4 rows of 128 B per warp
+        instruction; the warps take turns at groups of 4 rows."""
+        tile_info_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.num_tile_stage
+        )
+        meta_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.num_meta_stage
+        )
+        chunk_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.num_chunk_stage
+        )
+        tile_m, tile_n = self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1]
+        chunks = self.num_chunk_stage
+        nw = len(self.reduce_warp_id)
         policy = EVICT_LAST if cutlass.const_expr(self.evict_last) else EVICT_NORMAL
-        r = warp
-        while r < self.cta_tile_shape_mnk[0]:
-            if tile_m_start + r < tile_info[4]:
-                token = sMetaTokenIdx[(r, meta_index)]
-                dst = (
-                    out.iterator.toint()
-                    + (cutlass.Int64(token) * out.shape[1] + coord_n + lane * 8) * 2
-                )
-                red_add_bf16x2_v4(
-                    dst,
-                    *ptx.lds_v4(sC[r, None, 0].iterator.toint() + lane * 16),
-                    policy,
-                )
-            r += nw
-        self.epilog_sync_barrier.arrive_and_wait()
+        out_addr = out.iterator.toint()
+        ring = sC.iterator.toint()
+        vec = lane % 8
+        rows = [4 * (warp + nw * g) + lane // 8 for g in range(tile_m // 4 // nw)]
+        tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
+        tile_info_pipeline.consumer_wait(tile_info_state)
+        for i in cutlass.range_constexpr(5):
+            tile_info[i] = sInfo[(i, tile_info_state.index)]
+        is_valid_tile = tile_info[3] == 1
+        cute.arch.fence_proxy("async.shared", space="cta")
+        tile_info_pipeline.consumer_release(tile_info_state)
+        tile_info_state.advance()
+        # the epilogue stages a tile from its last chunk on (accumulator
+        # stage 0) or from its first, alternately
+        parity = cutlass.Int32(0)
+        while is_valid_tile:
+            valid_rows = tile_info[4] - tile_info[0] * tile_m
+            col0 = tile_info[1] * tile_n + vec * 8
+            meta_pipeline.consumer_wait(meta_state)
+            tokens = [
+                sMetaTokenIdx[(rows[g], meta_state.index)] for g in range(len(rows))
+            ]
+            for c in cutlass.range_constexpr(chunks):
+                col = col0 + (c + (1 - parity) * (chunks - 1 - 2 * c)) * _CHUNK_COLS
+                chunk_pipeline.consumer_wait(chunk_state)
+                base = ring + chunk_state.index * (tile_m * _CHUNK_COLS * 2)
+                for g in cutlass.range_constexpr(len(rows)):
+                    if rows[g] < valid_rows:
+                        red_add_bf16x2_v4(
+                            out_addr
+                            + (cutlass.Int64(tokens[g]) * out.shape[1] + col) * 2,
+                            *ptx.lds_v4(
+                                base
+                                + rows[g] * (_CHUNK_COLS * 2)
+                                + (vec ^ (rows[g] % 8)) * 16
+                            ),
+                            policy,
+                        )
+                chunk_pipeline.consumer_release(chunk_state)
+                chunk_state.advance()
+            meta_pipeline.consumer_release(meta_state)
+            meta_state.advance()
+            parity = 1 - parity
+
+            tile_info_pipeline.consumer_wait(tile_info_state)
+            for i in cutlass.range_constexpr(5):
+                tile_info[i] = sInfo[(i, tile_info_state.index)]
+            is_valid_tile = tile_info[3] == 1
+            cute.arch.fence_proxy("async.shared", space="cta")
+            tile_info_pipeline.consumer_release(tile_info_state)
+            tile_info_state.advance()
 
     @cute.jit
     def _bulk_reduce_rows(
@@ -2185,6 +2301,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         num_smem_capacity: int,
         occupancy: int,
         resident_b_k_tiles: int,
+        register_reduce: bool,
     ) -> tuple[int, int, int, int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
@@ -2204,6 +2321,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             occupancy (int): Target number of CTAs per SM (occupancy).
             resident_b_k_tiles (int): B stages of the resident B (0: B shares
                 the A stages).
+            register_reduce (bool): The reduce warps trail the loads by a few
+                tiles: more tile info and metadata stages.
 
         Returns:
             tuple[int, int, int, int, int, int]: The number of ACC, A (and B),
@@ -2218,11 +2337,11 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         num_c_stage = 1
 
         # Default Tile info stages
-        num_tile_stage = 2
+        num_tile_stage = 8 if register_reduce else 2
 
         # Metadata loader pipeline depth (meta warp -> epilogue). Lets the loader
         # prefetch the per-row {token_idx, combined_scale} ahead of the epilogue.
-        num_meta_stage = 2
+        num_meta_stage = 4 if register_reduce else 2
         # Per-row metadata smem held by the loader: token_idx (int32) +
         # combined_scale (final_scale_dtype), cta_M rows per stage.
         token_idx_bytes = cutlass.Int32.width // 8
