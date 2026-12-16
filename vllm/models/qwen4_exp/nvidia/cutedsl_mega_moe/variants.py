@@ -74,7 +74,7 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # instead of its separate kernels next to the MoE. Below SHARED_MIN those
     # share TcGemm's SMs (no shared memory) and cost less.
     "SHARED_MIN": {1: 3, 2: OFF, 4: OFF, 8: OFF},
-    "SHARED_MAX": {1: 64, 2: 0, 4: 0, 8: 0},
+    "SHARED_MAX": {1: 160, 2: 0, 4: 0, 8: 0},
     # The flat combine reduces each token on two warps (column halves): one
     # round of loads instead of two.
     "REDUCE_SPLIT_MAX": {1: 0, 2: 640, 4: 512, 8: 3071},
