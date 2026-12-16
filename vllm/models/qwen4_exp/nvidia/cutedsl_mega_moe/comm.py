@@ -18,15 +18,20 @@ def signal_peers_once(ctr, G, pb, flag_off, rank, value=None):
     (stores `value` into it if given).
 
     Call after a CTA barrier that follows the CTA's (completed) remote writes.
+    On one GPU (one peer: the rank itself) at GPU scope.
     """
     tidx, _, _ = cute.arch.thread_idx()
+    scope = "gpu" if len(pb) == 1 else "sys"
     if tidx == 0:
         old = cute.arch.atomic_add(ptx.gptr(ctr), 1, sem="acq_rel", scope="gpu")
         if old == G - 1:
             ptx.st_b32(ctr, 0)
             # One release fence, then independent relaxed signals: chained
             # red.release ops would each wait for the previous one's ack.
-            cute.arch.fence_acq_rel_sys()
+            if cutlass.const_expr(len(pb) == 1):
+                cute.arch.fence_acq_rel_gpu()
+            else:
+                cute.arch.fence_acq_rel_sys()
             for d in cutlass.range_constexpr(len(pb)):
                 flag = pb[d] + flag_off + rank * 4
                 if cutlass.const_expr(value is None):
@@ -36,28 +41,35 @@ def signal_peers_once(ctr, G, pb, flag_off, rank, value=None):
                         op="add",
                         dtype="u32",
                         sem="relaxed",
-                        scope="sys",
+                        scope=scope,
                     )
                 else:
-                    ptx.st_relaxed_sys(flag, value)
+                    cute.arch.store(
+                        ptx.gptr(flag), Int32(value), sem="relaxed", scope=scope
+                    )
 
 
 @cute.jit
-def wait_flag(flag, target, cnt=None):
+def _ld(addr, sem: str, scope: str):
+    return cute.arch.load(ptx.gptr(addr), Int32, sem=sem, scope=scope)
+
+
+@cute.jit
+def wait_flag(flag, target, cnt=None, scope: str = "sys"):
     """Spin until the int32 at `flag` (or, if given, the one at `cnt`)
     reaches `target`, then acquire it."""
     if cutlass.const_expr(cnt is None):
-        while ptx.ld_relaxed_sys(flag) - target < 0:
+        while _ld(flag, "relaxed", scope) - target < 0:
             pass
-        ptx.ld_acquire_sys(flag)
+        _ld(flag, "acquire", scope)
     else:
         pend = Int32(1)
         while pend != 0:
-            pend = Int32(ptx.ld_relaxed_sys(flag) - target < 0) * Int32(
-                ptx.ld_relaxed_sys(cnt) - target < 0
+            pend = Int32(_ld(flag, "relaxed", scope) - target < 0) * Int32(
+                _ld(cnt, "relaxed", scope) - target < 0
             )
-        ptx.ld_acquire_sys(flag)
-        ptx.ld_acquire_sys(cnt)
+        _ld(flag, "acquire", scope)
+        _ld(cnt, "acquire", scope)
 
 
 @cute.jit
@@ -65,13 +77,14 @@ def wait_flags(flags, target, num_ranks: int, counts=None):
     """Thread q < num_ranks waits for source q, then the CTA syncs; with
     `counts`, source q has arrived once its flag or its counter reaches
     `target` (sources that send everything before signalling bump the
-    counter)."""
+    counter). On one GPU at GPU scope."""
     tidx, _, _ = cute.arch.thread_idx()
+    scope = "gpu" if num_ranks == 1 else "sys"
     if tidx < num_ranks:
         if cutlass.const_expr(counts is None):
-            wait_flag(flags + tidx * 4, target)
+            wait_flag(flags + tidx * 4, target, scope=scope)
         else:
-            wait_flag(flags + tidx * 4, target, counts + tidx * 4)
+            wait_flag(flags + tidx * 4, target, counts + tidx * 4, scope)
     cute.arch.barrier()
 
 
