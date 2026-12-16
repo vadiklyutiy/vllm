@@ -120,12 +120,16 @@ class Qwen4MegaMoEWorkspace:
         self.ll = LocalLayout(self.cap, geo)
         sl, ll = self.sl, self.ll
 
-        self.buf = symm_mem.empty(sl.nbytes, dtype=torch.uint8, device=device)
-        self.handle = symm_mem.rendezvous(self.buf, group)
+        if geo.num_ranks > 1:
+            self.buf = symm_mem.empty(sl.nbytes, dtype=torch.uint8, device=device)
+            self.handle = symm_mem.rendezvous(self.buf, group)
+            ptrs = [int(p) for p in self.handle.buffer_ptrs]
+        else:
+            self.buf = torch.empty(sl.nbytes, dtype=torch.uint8, device=device)
+            ptrs = [self.buf.data_ptr()]
         self.buf.zero_()
         self.buf[sl.lcomb :].fill_(255)
         self.buf[sl.lx :].fill_(DISPATCH_SENTINEL & 0xFF)
-        ptrs = [int(p) for p in self.handle.buffer_ptrs]
         self.peers = torch.tensor(ptrs, dtype=torch.int64, device=device)
         self.lws = torch.zeros(ll.nbytes // 4, dtype=torch.int32, device=device)
         rows = geo.num_ranks * self.cap
