@@ -55,7 +55,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass._mlir.dialects import math
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from vllm.cute_utils import EVICT_FIRST, ptx_mem
+from vllm.cute_utils import EVICT_FIRST, EVICT_LAST, ptx_mem
 
 from .. import ptx, umma
 from .custom_pipeline import PipelineCpAsyncUmma
@@ -98,6 +98,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         stream_sources: int = 0,
         pusher=None,
         evict_first_b: bool = False,
+        evict_last_c: bool = False,
         prefetch_first_tiles: int = 0,
         sfa_warp_k: int = 0,
         mcast_tiles: int = 0,
@@ -120,6 +121,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # B (weight) tiles are read once per call: load them evict-first so
         # they do not push the FC1 output out of L2 before FC2 reads it.
         self.evict_first_b = evict_first_b
+        # C (the FC1 output) is stored evict-last so it stays in L2 for FC2.
+        self.evict_last_c = evict_last_c
         # qwen4_mega_moe: the scheduler warps L2-prefetch the B rows (and
         # block scales) of their first persistent tiles before the grid
         # dependency wait, without reading the tile lists: M-tile m is taken
@@ -2384,6 +2387,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             tma_atom_c,
                             bSG_sC[(None, c_buffer)],
                             bSG_gC[(None, real_subtile_idx)],
+                            cache_policy=(
+                                EVICT_LAST
+                                if cutlass.const_expr(self.evict_last_c)
+                                else None
+                            ),
                         )
                         # Fence and barrier to make sure shared memory store is visible
                         # to TMA store

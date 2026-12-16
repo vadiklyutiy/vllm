@@ -275,6 +275,7 @@ class Qwen4MegaMoEWorkspace:
         pair: bool,
         sfa_warp: bool,
         early: bool,
+        evict_last: bool,
     ) -> None:
         lws = self.lws.data_ptr()
         wait = (0, 0, 0)
@@ -313,6 +314,7 @@ class Qwen4MegaMoEWorkspace:
             pusher=self._pusher if stream else None,
             push_args=(self.peers.data_ptr(), self.rank, lws + self.ll.fc1_ctr),
             evict_first_b=evict_first,
+            evict_last_c=evict_last,
             prefetch_first_tiles=prefetch_tiles,
             mcast_tiles=2 if pair else 0,
             sfa_warp=sfa_warp,
@@ -488,7 +490,15 @@ class Qwen4MegaMoEWorkspace:
                 w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0, acc, hs, shared
             )
         else:
-            self._fc1(w, v.stream, v.evict_first, v.pair, v.sfa_warp, v.early_trigger)
+            self._fc1(
+                w,
+                v.stream,
+                v.evict_first,
+                v.pair,
+                v.sfa_warp,
+                v.early_trigger,
+                v.fc1_evict_last,
+            )
             self._fc2(w, v, acc)
         if one_gpu:
             return output

@@ -62,7 +62,6 @@ vllm/config/utils.py:unused-function:set_from_deprecated_env_if_set
 vllm/connections.py:unused-method:HTTPConnection.async_get_json
 vllm/connections.py:unused-method:HTTPConnection.async_get_text
 vllm/connections.py:unused-method:_BodyReadSocket.recv_into
-vllm/cute_utils/__init__.py:unused-variable:EVICT_LAST
 vllm/cute_utils/__init__.py:unused-variable:EVICT_NORMAL
 vllm/device_allocator/__init__.py:unused-method:MemAllocator.get_current_usage
 vllm/device_allocator/cumem.py:unused-method:CuMemAllocator.get_current_usage

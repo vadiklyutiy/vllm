@@ -96,6 +96,7 @@ def fc1(
     pusher=None,
     push_args: tuple[int, int, int] = (0, 0, 0),
     evict_first_b: bool = False,
+    evict_last_c: bool = False,
     prefetch_first_tiles: int = 0,
     sfa_warp: bool = False,
     mcast_tiles: int = 0,
@@ -136,6 +137,7 @@ def fc1(
         push_args: `(peers, rank, tile_counter)` for `pusher`: peer
             pointer table, EP rank, int32 tile counter (zero at launch).
         evict_first_b: Load B and its scales with an L2 evict-first hint.
+        evict_last_c: Store C with an L2 evict-last hint.
         prefetch_first_tiles: L2-prefetch the B rows and scales of each CTA's
             first this many persistent tiles before the grid dependency wait,
             taking M-tile `m` as expert `m` (the tile lists are not read).
@@ -214,6 +216,7 @@ def fc1(
         stream_sources,
         None if pusher is None else pusher.key(),
         evict_first_b,
+        evict_last_c,
         prefetch_first_tiles,
         sfa_warp,
         mcast_tiles,
@@ -231,6 +234,7 @@ def fc1(
             stream_sources=stream_sources,
             pusher=pusher,
             evict_first_b=evict_first_b,
+            evict_last_c=evict_last_c,
             prefetch_first_tiles=prefetch_first_tiles,
             sfa_warp_k=k if sfa_warp else 0,
             mcast_tiles=mcast_tiles,
