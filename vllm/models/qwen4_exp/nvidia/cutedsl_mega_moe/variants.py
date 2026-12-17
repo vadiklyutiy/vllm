@@ -34,7 +34,7 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # DispatchSort / Combine on `small_ctas` CTAs up to these, then one per
     # SM: fewer CTA arrivals to count, more SMs left to the GEMMs. DEP2's
     # DispatchSort, which routes the tokens, is faster on all SMs above TC_MAX.
-    "SMALL_DISPATCH": {1: 512, 2: 432, 4: 1920, 8: 1664},
+    "SMALL_DISPATCH": {1: 3072, 2: 432, 4: 1920, 8: 1664},
     "SMALL_COMBINE": 112,
     # Combine claims rows from an atomic cursor instead of a fixed stride
     # (the chunked combine always does), so CTAs that push faster take more.
@@ -60,7 +60,7 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # DispatchSort (with PDL) launches FC1 right after its own grid dependency
     # wait instead of after the exchange, so FC1's guessed weight prefetch
     # overlaps the exchange (TcGemm has none); with the small DispatchSort.
-    "EARLY_TRIGGER_MAX": {1: 768, 2: 768, 4: 1920, 8: 768},
+    "EARLY_TRIGGER_MAX": {1: 0, 2: 768, 4: 1920, 8: 768},
     # FC1 on (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
     # weight stages of same-expert pairs by TMA multicast; DispatchSort lists
     # the experts with an even tile count first. Not when streaming.
@@ -69,7 +69,7 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # FC1 and FC2 while its jobs of up to 32 tokens of one expert read each
     # expert's weights about once, also with skewed routing. TcGemm's tables
     # are sized for this value at creation.
-    "TC_MAX": {1: 1280, 2: 432, 4: 176, 8: 104},
+    "TC_MAX": {1: 1024, 2: 432, 4: 176, 8: 104},
     # One GPU: TcGemm also runs the layer's bf16 shared expert (if bound)
     # instead of its separate kernels next to the MoE. Below SHARED_MIN those
     # share TcGemm's SMs (no shared memory) and cost less.
