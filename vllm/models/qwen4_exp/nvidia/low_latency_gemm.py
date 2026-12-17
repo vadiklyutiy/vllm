@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
     row_stride_ok,
@@ -96,6 +97,14 @@ QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
         1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, static_k=10240),
         2: SkinnyGemmConfig(2, 256, 1, k_unroll=2, static_k=10240),
         4: SkinnyGemmConfig(4, 256, 1, k_unroll=2),
+    },
+    # mlp.gate router, TP=1 only (it is replicated at every TP size).
+    (512, 2560): {
+        1: SkinnyGemmConfig(1, 160, 2, k_unroll=4, vector_width=4, static_k=2560),
+        2: SkinnyGemmConfig(2, 160, 2, vector_width=4, static_k=2560),
+        4: SkinnyGemmConfig(4, 160, 2, static_k=2560),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        16: SkinnyGemmConfig(16, 64, 1, k_unroll=2, static_k=2560),
     },
 }
 
@@ -1156,6 +1165,10 @@ def enable_qwen4_exp_low_latency_gemm(
         return
     if not shape_dynamic_skinny_gemm.is_available():
         return
+    tp_size = get_current_vllm_config().parallel_config.tensor_parallel_size
+    if plans is QWEN4_EXP_SM103_GEMM_PLANS and tp_size > 1:
+        # At TP4 + EP GB300's router plans lose to cuBLAS from 2 tokens.
+        plans = {shape: plan for shape, plan in plans.items() if shape != (512, 2560)}
 
     warmup_configs: set[SkinnyGemmConfig] = set()
     for child in module.modules():
