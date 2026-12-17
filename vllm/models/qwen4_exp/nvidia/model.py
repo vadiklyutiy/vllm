@@ -211,6 +211,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 and not envs.is_set("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD")
                 else envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
             )
+            # see `_ungated_shared_expert`
+            self._gate_first = (
+                self.ep_size == 1
+                and vllm_config.kernel_config.moe_backend == QWEN4_MEGA_MOE
+            )
             offer_shared_expert(self.experts, self.shared_expert)
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
@@ -245,9 +250,15 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         mlp = self.shared_expert
         assert mlp is not None and mlp.expert_gate is not None
         gate_up, _ = mlp.gate_up_proj(x)
+        # One GPU with qwen4_mega_moe: next to TcGemm or FC1/FC2, which hold
+        # every SM once they start, a side-stream GEMM not yet running waits
+        # for their end: the gate's (it needs only x) goes right after
+        # gate/up, before the down projection.
+        gate = mlp.expert_gate(x)[0] if self._gate_first else None
         out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
         out, _ = mlp.down_proj(out)
-        gate, _ = mlp.expert_gate(x)
+        if gate is None:
+            gate, _ = mlp.expert_gate(x)
         return out, gate
 
     def forward(
