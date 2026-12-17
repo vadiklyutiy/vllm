@@ -97,6 +97,14 @@ QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
         2: SkinnyGemmConfig(2, 256, 1, k_unroll=2, static_k=10240),
         4: SkinnyGemmConfig(4, 256, 1, k_unroll=2),
     },
+    # mlp.gate router, TP=1.
+    (512, 2560): {
+        1: SkinnyGemmConfig(1, 160, 2, k_unroll=4, vector_width=4, static_k=2560),
+        2: SkinnyGemmConfig(2, 160, 2, vector_width=4, static_k=2560),
+        4: SkinnyGemmConfig(4, 160, 2, static_k=2560),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        16: SkinnyGemmConfig(16, 64, 1, k_unroll=2, static_k=2560),
+    },
 }
 
 # H200 plans selected by exhaustive CUDA graph replay measurements over
