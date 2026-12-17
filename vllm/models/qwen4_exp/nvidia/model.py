@@ -245,9 +245,14 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         mlp = self.shared_expert
         assert mlp is not None and mlp.expert_gate is not None
         gate_up, _ = mlp.gate_up_proj(x)
+        # One GPU: next to TcGemm, which holds every SM once it starts, a
+        # side-stream GEMM not yet running waits for its end: the gate's (it
+        # needs only x) goes right after gate/up, before the down projection.
+        gate = mlp.expert_gate(x)[0] if self.ep_size == 1 else None
         out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
         out, _ = mlp.down_proj(out)
-        gate, _ = mlp.expert_gate(x)
+        if gate is None:
+            gate, _ = mlp.expert_gate(x)
         return out, gate
 
     def forward(
