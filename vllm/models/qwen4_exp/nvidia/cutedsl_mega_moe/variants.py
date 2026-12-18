@@ -67,9 +67,10 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     "FC1_PAIR_MIN": {1: 385, 2: 385, 4: 1536, 8: 736},
     # One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) instead of
     # FC1 and FC2 while its jobs of up to 32 tokens of one expert read each
-    # expert's weights about once, also with skewed routing. TcGemm's tables
+    # expert's weights about once. Above it, real (skewed) decode routing
+    # gives hot experts several jobs and the FC path wins. TcGemm's tables
     # are sized for this value at creation.
-    "TC_MAX": {1: 1024, 2: 432, 4: 176, 8: 104},
+    "TC_MAX": {1: 512, 2: 432, 4: 176, 8: 104},
     # One GPU: TcGemm also runs the layer's bf16 shared expert (if bound)
     # instead of its separate kernels next to the MoE. Below SHARED_MIN those
     # share TcGemm's SMs (no shared memory) and cost less.
