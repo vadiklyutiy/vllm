@@ -86,6 +86,11 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # FC2's clusters take contiguous M ranges for one N tile pair at a time
     # and keep an expert's B tile in smem over its consecutive M tiles.
     "FC2_B_RUNS_MIN": {1: 6144, 2: 3584, 4: 3072, 8: OFF},
+    # One GPU: FC1 lets FC2 launch right after its grid dependency wait, so
+    # FC2 waits for the SMs that FC1's tail frees ahead of the kernels issued
+    # next to the MoE (the model's shared expert activation), instead of
+    # starting after them.
+    "EARLY_FC2_MIN": {1: 0, 2: OFF, 4: OFF, 8: OFF},
 }
 
 # TcGemm's own tables are built for up to these many tokens per source.
@@ -135,6 +140,7 @@ class Tuning:
     few_ctas_max: int
     fc1_sfa_warp_min: int
     fc2_b_runs_min: int
+    early_fc2_min: int
     lamport_max: int
     # CTAs of the small DispatchSort and Combine (few_ctas up to few_ctas_max)
     small_ctas: int = 48
@@ -198,6 +204,7 @@ class Variants:
     fc1_evict_last: bool
     sfa_warp: bool
     fc2_b_runs: bool
+    early_fc2: bool
     chunked: bool
     dyn: bool
     reduce_split: bool
@@ -241,6 +248,7 @@ def select_variants(tuning: Tuning, hint: int) -> Variants:
         fc1_evict_last=not tc and hint <= t.fc1_evict_last_max,
         sfa_warp=not tc and hint >= t.fc1_sfa_warp_min,
         fc2_b_runs=not tc and hint >= t.fc2_b_runs_min,
+        early_fc2=not tc and not stream and hint >= t.early_fc2_min,
         chunked=chunked,
         dyn=dyn,
         reduce_split=not chunked and hint <= t.reduce_split_max,

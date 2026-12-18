@@ -102,6 +102,7 @@ def fc1(
     sfa_warp: bool = False,
     mcast_tiles: int = 0,
     prefetch_tables: tuple[int, int] | None = None,
+    early_dependents: bool = False,
 ) -> None:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
@@ -151,6 +152,8 @@ def fc1(
             first waits until the int64 flag reaches the epoch word + 1 (the
             preceding kernel stores it once the tile lists are complete) and
             then prefetches the listed experts' tiles.
+        early_dependents: Let the dependent kernel launch right after FC1's
+            grid dependency wait instead of at its end.
 
     """
     orig_m = a.shape[0]
@@ -222,6 +225,7 @@ def fc1(
         k if sfa_warp else 0,
         mcast_tiles,
         prefetch_tables is not None,
+        early_dependents,
     )
     compiled = _fc1_cache.get(key)
     if compiled is None:
@@ -242,6 +246,7 @@ def fc1(
             sfa_warp_k=k if sfa_warp else 0,
             mcast_tiles=mcast_tiles,
             prefetch_tables=prefetch_tables is not None,
+            early_dependents=early_dependents,
         )
         compiled = _fc1_cache[key] = cute.compile(
             gemm.wrapper,
