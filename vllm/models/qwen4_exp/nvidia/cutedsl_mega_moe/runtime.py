@@ -279,6 +279,7 @@ class Qwen4MegaMoEWorkspace:
         sfa_warp: bool,
         early: bool,
         evict_last: bool,
+        early_fc2: bool,
     ) -> None:
         lws = self.lws.data_ptr()
         wait = (0, 0, 0)
@@ -322,6 +323,7 @@ class Qwen4MegaMoEWorkspace:
             mcast_tiles=2 if pair else 0,
             sfa_warp=sfa_warp,
             prefetch_tables=prefetch_tables,
+            early_dependents=early_fc2,
         )
 
     def _fc2(self, w: Qwen4MegaMoEWeights, v: Variants, acc: torch.Tensor) -> None:
@@ -504,6 +506,7 @@ class Qwen4MegaMoEWorkspace:
                 v.sfa_warp,
                 v.early_trigger,
                 v.fc1_evict_last,
+                v.early_fc2,
             )
             self._fc2(w, v, acc)
         if one_gpu:

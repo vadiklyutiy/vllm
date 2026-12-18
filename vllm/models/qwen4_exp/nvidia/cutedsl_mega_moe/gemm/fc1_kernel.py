@@ -103,6 +103,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         sfa_warp_k: int = 0,
         mcast_tiles: int = 0,
         prefetch_tables: bool = False,
+        early_dependents: bool = False,
     ):
         self.sf_vec_size = sf_vec_size
         self.topk = topk
@@ -133,6 +134,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # it once the tile lists are complete), then prefetch the listed
         # experts.
         self.prefetch_tables = prefetch_tables
+        # qwen4_mega_moe: the dependent kernel may launch right after the
+        # grid dependency wait (its CTAs then take the SMs that this kernel's
+        # last tiles free) instead of at the end.
+        self.early_dependents = early_dependents
         # qwen4_mega_moe: with `sfa_warp_k` (the static K) warp 11 loads the
         # A scales, 16 B per row and K-tile and SFA_AHEAD K-tiles ahead,
         # instead of 4 B LDGSTS per row and scale atom in the A warps.
@@ -1156,6 +1161,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             self.cta_sync_barrier.arrive_and_wait()
 
         cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.early_dependents):
+            cute.arch.griddepcontrol_launch_dependents()
 
         if cutlass.const_expr(self.pusher is not None):
             # persistent CTA index (the scheduler's linear start) is bidz
