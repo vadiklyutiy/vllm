@@ -93,6 +93,20 @@ def tma_4d(dst, tmap, x, y, z, w, mbar, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def acquire_tensor_map(tmap, *, loc=None, ip=None):
+    """Makes the host-written TMA descriptor at global `tmap` visible to the
+    tensormap proxy; once per CTA before the thread's first use."""
+    ptx._asm(
+        None,
+        [ptx._i64(tmap, loc, ip)],
+        "fence.proxy.tensormap::generic.acquire.sys [$0], 128;",
+        "l,~{memory}",
+        loc,
+        ip,
+    )
+
+
 def sw64_tiles_(w: torch.Tensor, inverse: bool = False) -> None:
     """Rearranges the K-major rows of `w` (`[experts, rows, K bytes]`) in
     place into tiles of 128 rows x 64 B, each the UMMA SW64 K-major smem

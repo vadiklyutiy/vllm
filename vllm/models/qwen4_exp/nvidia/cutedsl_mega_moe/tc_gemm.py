@@ -582,6 +582,9 @@ class TcGemm:
         if warp == PROD_WARP:  # noqa: SIM102
             if cute.arch.lane_idx() == 0:
                 misc[_M_FIRST] = _atom_inc(flags + _F_CLAIM * 4)
+                if cutlass.const_expr(self.shared):
+                    umma.acquire_tensor_map(tmap13s)
+                    umma.acquire_tensor_map(tmap2s)
         par = Int32(0)
         if cutlass.const_expr(self.own_hint):
             # the previous Combine set the epoch; read before the exchange lands
