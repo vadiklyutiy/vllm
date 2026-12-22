@@ -606,7 +606,9 @@ def _epoch_words(workspace) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     def words(offset: int, count: int) -> torch.Tensor:
         return workspace.buf[offset : offset + 8 * count].view(torch.int64)
 
-    every = [lws[ll.epoch // 8 :][:1], words(sl.disp_cnt, n), words(sl.comb_cnt, n)]
+    every = [lws[ll.epoch // 8 :][:1], words(sl.disp_cnt, n)]
+    if n > 1:  # one GPU: no Combine
+        every.append(words(sl.comb_cnt, n))
     some = [
         lws[ll.tables_ready // 8 :][:1],
         words(sl.rout_flag, n),
@@ -637,19 +639,29 @@ def _seed_epoch(workspace, epoch: int, lag: int) -> int:
 def _epoch_wraparound(env: dict[str, str], world_size: int, port: int | None):
     """From each seed of `_EPOCH_SEEDS`: a small batch, the chunked combine,
     then the streaming dispatch (where the EP size has it), a different rank
-    late in each step. Every row must be within the float64 bound and the
-    epoch and the counters must advance by one per step."""
+    late in each step; on one GPU, both epoch steps: TcGemm (own tables, with
+    the shared expert, DispatchSort's tables), then FC2 (and the FC1 tables
+    flag), without and with B runs. Every row must be within the float64
+    bound and the epoch and the counters must advance by one per step."""
     with dep_rank(env, port, CAPACITY):
         rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
         experts = RandomExperts(1000, device)
-        layer = make_layer(0, device, experts)
+        mlp = None
+        if world_size == 1:
+            # TcGemm runs its jobs; zero down projection: the routed output
+            mlp = make_shared_expert(77, device)
+            mlp.down_proj.weight.data.zero_()
+        layer = make_layer(0, device, experts, shared_expert=mlp)
         mega_moe = mega_moe_of(layer)
         reference = Float64Reference(experts, layer)
         stock = make_flashinfer_reference(layer)
         workspace = get_workspace(get_ep_group().device_group, CAPACITY, device)
         tuning = workspace.tuning
         hints = [1, tuning.chunked_min, tuning.stream_min]
+        if world_size == 1:
+            hints = [1, tuning.shared_min, tuning.tiny_sort + 1, tuning.tc_max + 1]
+            hints.append(tuning.fc2_b_runs_min)
         hints = [hint for hint in hints if hint <= workspace.cap]
         failures: list[str] = []
         for seed, lag in _EPOCH_SEEDS:
