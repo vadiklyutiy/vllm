@@ -193,7 +193,7 @@ See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration
     - Default: `false`
     - Off, P stops at the plain backoff (N-1 for Mamba) and D's steps stay decode-only, but D holds no prefix-cached state for the prompt, so a follow-up turn routed straight to D (conditional P/D) recomputes the whole history.
     - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
-    - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
+    - P and D must use the same value. When it is on, push mode also needs P and D to agree on prefix caching, on the prefix-cache alignment (`--prefix-match-unit`) and, with a multi-module MTP drafter, on `num_speculative_tokens`, because where P stops depends on them. In push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
 
 ## Bidirectional KV Transfer (Multi-turn)

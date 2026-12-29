@@ -34,7 +34,7 @@ from tests.v1.kv_connector.unit.utils import (
     allocate_kv_caches,
     make_kv_cache_group,
 )
-from tests.v1.spec_decode.utils import fake_speculative_config
+from tests.v1.spec_decode.utils import attach_speculator_config, fake_speculative_config
 from vllm import LLM
 from vllm.config import (
     KVTransferConfig,
@@ -100,6 +100,9 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.config import (
+    MultiModuleMTPSpeculatorConfig,
+)
 
 from .utils import (
     as_single_stage,
@@ -5050,6 +5053,51 @@ def test_mamba_checkpoint_backoff_compatibility_hash(mode):
 
     assert off_hash == default_hash
     assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    # (enable_prefix_caching, cache_hit_alignment_tokens, multi-module MTP
+    # depth or None without a drafter)
+    "local,remote,should_match",
+    [
+        ((True, 8, None), (True, 8, None), True),
+        # P and D round the cut down to different Mamba checkpoints.
+        ((True, 8, None), (True, 16, None), False),
+        # Only one side has prefix-cached Mamba states to round down to.
+        ((True, 8, None), (False, 8, None), False),
+        # Without prefix caching the cut does not depend on the alignment.
+        ((False, 8, None), (False, 16, None), True),
+        # A deeper MTP chain backs off by a wider window.
+        ((True, 8, 2), (True, 8, 3), False),
+    ],
+)
+def test_mamba_checkpoint_backoff_cut_compatibility_hash(
+    local: tuple[bool, int, int | None],
+    remote: tuple[bool, int, int | None],
+    should_match: bool,
+):
+    """With the Mamba checkpoint backoff, push-mode P and D must match only if
+    they cut the prompt at the same token."""
+
+    def push_hash(enable_prefix_caching: bool, alignment: int, mtp_depth: int | None):
+        config = create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": True}
+        )
+        config.cache_config.enable_prefix_caching = enable_prefix_caching
+        config.cache_config.cache_hit_alignment_tokens = alignment
+        if mtp_depth is not None:
+            _set_test_speculative_config(
+                config, method="mtp", num_speculative_tokens=mtp_depth
+            )
+            attach_speculator_config(
+                config.speculative_config, MultiModuleMTPSpeculatorConfig
+            )
+        return compute_nixl_compatibility_hash(
+            config, "FLASH_ATTN", transfer_mode="push"
+        )
+
+    assert (push_hash(*local) == push_hash(*remote)) is should_match
 
 
 @pytest.mark.skip_global_cleanup
