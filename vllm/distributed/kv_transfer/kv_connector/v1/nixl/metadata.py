@@ -311,9 +311,9 @@ class ReqMeta:
     tp_size: int
     dcp_size: int = 1
     # Per-KV-cache-group logical blocks this rank already holds, i.e. its
-    # prefix-cache hit. Fixes where this rank's DCP slice starts relative to
-    # the remote's; kept per-group since hybrid models (e.g. SWA+FA) can have
-    # different cache-hit counts per group.
+    # prefix-cache hit. Fixes where this rank's blocks (e.g. its DCP slice)
+    # start relative to the remote's; kept per-group since hybrid models
+    # (e.g. SWA+FA) can have different cache-hit counts per group.
     local_num_computed_blocks: tuple[int, ...] = ()
     remote: RemoteMeta | None = None
     # Remote block size, discovered during NIXL handshake (push mode).

@@ -245,6 +245,122 @@ def test_region_pull_ignores_allocation_padding(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "remote_ratio,indexer_window,num_tokens,cached,local,remote,expected",
+    [
+        # P computed one token more than D loads, as when D backs off a
+        # deeper MTP lookahead, and the token takes one more block.
+        (
+            1,
+            None,
+            193,
+            (0, 0),
+            [[30, 31, 32], [40, 41, 42]],
+            [10, 11, 12, 13],
+            [(30, 10), (31, 11), (32, 12), (140, 110), (141, 111), (142, 112)],
+        ),
+        (
+            1,
+            None,
+            193,
+            (1, 0),
+            [[31, 32], [40, 41, 42]],
+            [10, 11, 12, 13],
+            [(31, 11), (32, 12), (140, 110), (141, 111), (142, 112)],
+        ),
+        # The same with two remote pages to a block, paired by position.
+        (
+            2,
+            None,
+            257,
+            (0, 0),
+            [[30, 31, 32, 33], [40, 41, 42, 43]],
+            [10, 11, 12],
+            [(30, 20), (31, 21), (32, 22), (33, 23)]
+            + [(140, 120), (141, 121), (142, 122), (143, 123)],
+        ),
+        (
+            2,
+            None,
+            257,
+            (1, 0),
+            [[31, 32, 33], [40, 41, 42, 43]],
+            [10, 11, 12],
+            [(31, 21), (32, 22), (33, 23)]
+            + [(140, 120), (141, 121), (142, 122), (143, 123)],
+        ),
+        # A sliding window keeps only its last blocks, so its prefix hit does
+        # not place them.
+        (
+            1,
+            128,
+            192,
+            (1, 1),
+            [[31, 32], [42]],
+            [10, 11, 12],
+            [(31, 11), (32, 12), (142, 112)],
+        ),
+    ],
+)
+def test_region_pull_reads_blocks_past_local_prefix_hit(
+    region_pull_worker,
+    remote_ratio,
+    indexer_window,
+    num_tokens,
+    cached,
+    local,
+    remote,
+    expected,
+):
+    """Full-attention blocks are read from the remote's at their position
+    past D's prefix hit, not counted back from P's last block."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    worker = region_pull_worker
+    worker._remote_physical_blocks_per_group = {"P": [remote_ratio]}
+    remote_info = worker.transfer_topo.get_engine_info.return_value
+    remote_info.remote_physical_blocks_per_logical = remote_ratio
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    indexer_manager = (
+        SlidingWindowManager.config(sliding_window=indexer_window)
+        if indexer_window
+        else FullAttentionManager.config()
+    )
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["resident"], spec, enable_kv_transfer=False),
+            KVCacheGroupSpec(["host"], spec),
+            KVCacheGroupSpec(["indexer"], spec, manager_config=indexer_manager),
+        ],
+    )
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="request",
+        local_block_ids=local,
+        local_num_computed_blocks=(0, *cached),
+        awaiting_kvs=True,
+        kv_transfer_params={
+            "remote_engine_id": "P",
+            "remote_request_id": "request-P",
+            "remote_host": "localhost",
+            "remote_port": 1,
+            "remote_num_tokens": num_tokens,
+            "remote_block_ids": [remote],
+        },
+    )
+    worker._read_blocks_for_req("request", metadata.reqs_to_recv["request"])
+    read = worker._read_blocks_mixed.call_args.kwargs
+    pairs = zip(read["local_block_descs_ids"], read["remote_block_descs_ids"])
+    assert [(int(a), int(b)) for a, b in pairs] == expected
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("num_pages", [0, 3, 19])
 @pytest.mark.parametrize("region_groups", [(0, 1), (1, 0, 1)])
 def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):

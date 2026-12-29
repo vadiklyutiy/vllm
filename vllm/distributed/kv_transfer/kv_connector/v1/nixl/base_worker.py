@@ -3007,6 +3007,7 @@ class NixlBaseConnectorWorker:
         decode_physical_per_logical: int,
         prefill_physical_per_logical: int,
         prefill_group_ids: Sequence[int] | None = None,
+        num_computed_blocks: Sequence[int | None] = (),
     ) -> tuple[BlockIds, BlockIds]:
         """Trim block ID lists so only the uncomputed suffix is transferred.
 
@@ -3019,8 +3020,12 @@ class NixlBaseConnectorWorker:
         sequence. This is mode-independent: pull passes its own (D) blocks as
         `decode`, push passes the remote D registration as `decode`.
 
-        For non-Mamba models: end-trim `prefill` to match `decode` count, so
-        already-cached prefix blocks are skipped in the transfer.
+        For non-Mamba models: pair `decode` with the `prefill` blocks past its
+        prefix hit, `num_computed_blocks[i]` kernel blocks for group `i` (none
+        by default). P's blocks past those D loads stay behind: D may load
+        fewer tokens than P computed, e.g. when it backs off a deeper MTP
+        lookahead. A group given None, e.g. a clipped sliding window, pairs
+        from the last block.
 
         For Mamba hybrid: SSM groups pair state slots by position and FA
         groups end-trim to the uncomputed suffix when physical-per-logical
@@ -3040,9 +3045,11 @@ class NixlBaseConnectorWorker:
         if not self._has_mamba:
             for i, prefill_group in enumerate(prefill_block_ids):
                 num_decode_blocks = len(decode_block_ids[i])
-                assert num_decode_blocks <= len(prefill_group)
-                if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                start = num_computed_blocks[i] if num_computed_blocks else 0
+                if start is None:
+                    start = len(prefill_group) - num_decode_blocks
+                assert 0 <= start <= len(prefill_group) - num_decode_blocks
+                prefill_block_ids[i] = prefill_group[start : start + num_decode_blocks]
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.

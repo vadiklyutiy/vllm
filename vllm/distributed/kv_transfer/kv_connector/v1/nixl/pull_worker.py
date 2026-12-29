@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import _is_attention_spec
 from vllm.logger import init_logger
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -273,6 +274,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         meta.remote.block_ids = remote_block_ids
         # The remote cache group each of ours pairs with (`_pair_regions`).
         remote_group_ids = self.remote_group_ids[engine_id]
+        transfer_group_ids = self.kv_cache_config.transfer_group_ids
+        hits = meta.local_num_computed_blocks
+        # Full-attention blocks start at our prefix cache hit; others, e.g. a
+        # sliding window the exchange clips, count back from the last token.
+        starts_at_hit = [
+            bool(hits) and issubclass(group.manager_cls, FullAttentionManager)
+            for group in self.kv_cache_config.transfer_groups
+        ]
         # Our blocks of each cache group and the remote's they are read from,
         # per remote rank.
         reads: dict[int, tuple[BlockIds, BlockIds]] = {}
@@ -290,6 +299,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_info.remote_physical_blocks_per_logical
                 ),
                 prefill_group_ids=remote_group_ids,
+                num_computed_blocks=[
+                    hits[g] * num if start else None
+                    for g, num, start in zip(
+                        transfer_group_ids,
+                        self._physical_blocks_per_group,
+                        starts_at_hit,
+                    )
+                ],
             )
             reads = {
                 rank: (
@@ -301,7 +318,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         else:
             # DCP and different block sizes pair blocks by their position in
             # the request (`_pair_blocks`).
-            transfer_group_ids = self.kv_cache_config.transfer_group_ids
             covered = [range(0)] * num_groups
             # The blocks past the last token are only left out when the
             # receive post-process zeroes them.
@@ -331,10 +347,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     f"Group {group}: decode needs {len(local)} blocks, "
                     f"prefill sent {len(remote)}"
                 )
-                # Only DCP-sharded groups interleave blocks from the first
+                # Under DCP only sharded groups interleave blocks from the first
                 # token; unsharded groups (e.g. replicated MLA or head-sharded
                 # GQA sliding-window drafts) pair from the last token.
-                counts_from_first_token = dcp_active and self._group_dcp_sharded[group]
+                counts_from_first_token = (
+                    self._group_dcp_sharded[group]
+                    if dcp_active
+                    else starts_at_hit[group]
+                )
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
                     rank,
