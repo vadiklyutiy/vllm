@@ -66,6 +66,11 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # expert's weights about once, also with skewed routing. TcGemm's tables
     # are sized for this value at creation.
     "TC_MAX": {1: 1280, 2: 432, 4: 176, 8: 104},
+    # One GPU: TcGemm also runs the layer's bf16 shared expert (if bound)
+    # instead of its separate kernels next to the MoE. Below SHARED_MIN those
+    # share TcGemm's SMs (no shared memory) and cost less.
+    "SHARED_MIN": {1: 3, 2: OFF, 4: OFF, 8: OFF},
+    "SHARED_MAX": {1: 64, 2: 0, 4: 0, 8: 0},
     # The flat combine reduces each token on two warps (column halves): one
     # round of loads instead of two.
     "REDUCE_SPLIT_MAX": {1: 0, 2: 640, 4: 512, 8: 3071},
@@ -119,6 +124,8 @@ class Tuning:
     early_trigger_max: int
     fc1_pair_min: int
     tc_max: int
+    shared_min: int
+    shared_max: int
     reduce_split_max: int
     few_ctas_max: int
     fc1_sfa_warp_min: int
@@ -134,6 +141,8 @@ class Tuning:
     def __post_init__(self):
         if self.tiny_sort > min(self.tc_max, TC_OWN_HINTS[-1]):
             raise ValueError(_NO_TINY_SORT)
+        if self.shared_max > self.tc_max:
+            raise ValueError("qwen4_mega_moe: SHARED_MAX must not exceed TC_MAX")
 
 
 def default_tuning(num_ranks: int, lamport_max: int) -> Tuning:
@@ -176,6 +185,7 @@ class Variants:
     few_ctas: bool
     stream: bool
     tc: bool
+    shared: bool
     direct: bool
     pair: bool
     early_trigger: bool
@@ -217,6 +227,7 @@ def select_variants(tuning: Tuning, hint: int) -> Variants:
         few_ctas=hint <= t.few_ctas_max and (small_dispatch or small_combine),
         stream=stream,
         tc=tc,
+        shared=tc and t.shared_min <= hint <= t.shared_max,
         direct=direct,
         pair=not stream and not tc and hint >= t.fc1_pair_min,
         early_trigger=not tc and small_dispatch and hint <= t.early_trigger_max,

@@ -26,7 +26,7 @@ from vllm.model_executor.layers.fused_moe.self_dispatching import (
 from vllm.platforms import current_platform
 
 from .deployment import SUPPORTED_CAPABILITIES
-from .layout import HIDDEN, NUM_EXPERTS, TOPK
+from .layout import HIDDEN, INTER, NUM_EXPERTS, TOPK
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
     from .runtime import Qwen4MegaMoEWeights
+    from .tc_gemm import SharedExpert
 
 # Layer parameter behind each per-expert tensor the megakernel reads.
 _KERNEL_PARAMS = (
@@ -86,8 +87,27 @@ def validate_qwen4_mega_moe_layer(layer: RoutedExperts) -> None:
         )
 
 
+def _shared_expert_weights(mlp: torch.nn.Module) -> SharedExpert | None:
+    """A sigmoid-gated bf16 shared expert's weight parameters (w13 [gate; up],
+    w2, gate) for TcGemm, or None if it has another shape or format."""
+    from .tc_gemm import SharedExpert
+
+    weights = (
+        mlp.gate_up_proj.weight,
+        mlp.down_proj.weight,
+        mlp.expert_gate.weight,
+    )
+    shapes = ((2 * INTER, HIDDEN), (HIDDEN, INTER), (1, HIDDEN))
+    for w, shape in zip(weights, shapes):
+        if w.dtype != torch.bfloat16 or w.shape != shape or not w.is_contiguous():
+            return None
+    return SharedExpert(*weights)
+
+
 def qwen4_mega_moe_weights(
-    layer: torch.nn.Module, quant_config: FusedMoEQuantConfig
+    layer: torch.nn.Module,
+    quant_config: FusedMoEQuantConfig,
+    shared_expert: torch.nn.Module | None = None,
 ) -> Qwen4MegaMoEWeights:
     """The layer's local experts as the megakernel reads them.
 
@@ -99,6 +119,8 @@ def qwen4_mega_moe_weights(
     the input scales. Every per-expert tensor is its layer parameter, whose
     storage the kernels take at each call: EPLB permutations write into it, and
     the weight cache's deposit (`--load-format ipc_cache`) moves it.
+    `shared_expert` (one GPU): the block's sigmoid-gated bf16 shared MLP,
+    whose parameters TcGemm reads likewise.
     """
     from .runtime import Qwen4MegaMoEWeights
 
@@ -113,6 +135,7 @@ def qwen4_mega_moe_weights(
         fc2_alpha=quant_config.g2_alphas,
         a1_gscale=a1_gscale.reshape(-1)[:1],
         a2_gscale=a2_gscale.reshape(-1)[:1],
+        shared=None if shared_expert is None else _shared_expert_weights(shared_expert),
     )
     for name, param_name in _KERNEL_PARAMS:
         if getattr(weights, name) is not getattr(layer, param_name):
@@ -153,6 +176,14 @@ class Qwen4MegaMoELayer:
                 )
             max_dp_tokens = num_tokens
         return max(max_dp_tokens, 1)  # the warmup starts at hint 1
+
+    def fuses_shared(self, num_tokens: int) -> bool:
+        """Whether a step of `num_tokens` tokens also runs the shared expert
+        (into the output), so the block must not."""
+        return (
+            self._weights.shared is not None
+            and self._workspace.variants(self.num_tokens_hint(num_tokens)).shared
+        )
 
     def __call__(
         self,
