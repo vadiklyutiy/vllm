@@ -43,9 +43,11 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
     load_experts,
     make_flashinfer_reference,
     make_layer,
+    make_shared_expert,
     mega_moe_of,
     new_layer,
     route,
+    shared_expert_reference,
 )
 from tests.utils import RemoteOpenAIServer
 from vllm.config import (
@@ -107,6 +109,8 @@ from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.deployment import (
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import (
     Qwen4MegaMoEExperts,
     Qwen4MegaMoEExpertsMonolithic,
+    fused_shared_expert,
+    offer_shared_expert,
 )
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.layout import (
     LAMPORT_DISPATCH_ROWS,
@@ -944,27 +948,36 @@ def test_dep4_streaming_dispatch_matches_flashinfer_cutedsl_reference():
 def _layer_runs_on_pre_processed_weights(
     env: dict[str, str], world_size: int, port: int
 ):
-    with dep_rank(env, port, CAPACITY) as vllm_config:
+    # one GPU: with a shared expert offered to both layers, up to the FC path
+    one_gpu = world_size == 1
+    steps = [step[:world_size] for step in STEPS]
+    if one_gpu:
+        steps = [(m,) for m in (1, 3, 64, 160, 161, 513)]
+    with dep_rank(env, port, max(CAPACITY, *map(max, steps))) as vllm_config:
         rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
-        source = make_layer(0, device, RandomExperts(0, device))
+        mlp = make_shared_expert(5, device) if one_gpu else None
+        source = make_layer(0, device, RandomExperts(0, device), shared_expert=mlp)
         reference = make_flashinfer_reference(source)
         params = dict(source.routed_experts.named_parameters())
-        # The weight cache's deposit moves each processed parameter to new
-        # storage (`set_`): the layer must run on it and free the old storage,
-        # zeroed here.
-        nbytes = sum(p.numel() * p.element_size() for p in params.values())
+        # The weight cache's deposit moves each processed parameter (one GPU:
+        # also the shared expert's) to new storage (`set_`): the layer must run
+        # on it and free the old storage, zeroed here.
+        moved = [*params.values(), *(mlp.parameters() if mlp is not None else ())]
+        sizes = [p.numel() * p.element_size() for p in moved]
         allocated = torch.accelerator.memory_allocated(device)
         with torch.no_grad():
-            for param in params.values():
+            for param in moved:
                 old = param.data
                 param.set_(old.clone())
                 old.view(torch.uint8).zero_()
             del old
         growth = torch.accelerator.memory_allocated(device) - allocated
-        assert growth < nbytes // 2, f"rank {rank}: kept {growth} of {nbytes} bytes"
+        assert growth < min(sizes), f"rank {rank}: kept {growth} of {sum(sizes)} bytes"
         stored = {name: p.view(torch.uint8).clone() for name, p in params.items()}
         layer = new_layer(1, device)
+        if mlp is not None:
+            offer_shared_expert(layer, mlp)
         for name, param in params.items():
             layer.routed_experts.register_parameter(
                 name, torch.nn.Parameter(param.data, requires_grad=False)
@@ -978,9 +991,9 @@ def _layer_runs_on_pre_processed_weights(
                 f"rank {rank}: {name} changed"
             )
 
+        tuning = default_tuning(world_size, 0)
         generator = torch.Generator(device=device).manual_seed(rank)
-        for step in STEPS:
-            step = list(step[:world_size])
+        for step in map(list, steps):
             m = step[rank]
             hidden_states = (
                 0.5
@@ -990,7 +1003,11 @@ def _layer_runs_on_pre_processed_weights(
                 m, NUM_EXPERTS, generator=generator, device=device
             ).bfloat16()
             expected = reference(hidden_states, *route(hidden_states, router_logits))
+            fused = one_gpu and tuning.shared_min <= m <= tuning.shared_max
+            if mlp is not None and fused:
+                expected = expected + shared_expert_reference(mlp, hidden_states)
             for name, moe in (("moved", source), ("pre-processed", layer)):
+                assert fused_shared_expert(moe, m) == fused
                 with set_forward_context(
                     None,
                     vllm_config,
@@ -1012,6 +1029,13 @@ def test_dep4_layer_runs_on_pre_processed_weights():
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
     distributed_run(_layer_runs_on_pre_processed_weights, EP_SIZE, get_open_port())
+
+
+@requires_sm100
+def test_one_gpu_layer_runs_on_pre_processed_weights():
+    """The same on one GPU, with the shared expert TcGemm runs offered to the
+    layers before their weights are post-processed; its parameters move too."""
+    distributed_run(_layer_runs_on_pre_processed_weights, 1, get_open_port())
 
 
 def _fresh_workspace_per_group(env: dict[str, str], world_size: int, ports: list[int]):

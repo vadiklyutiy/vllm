@@ -159,6 +159,15 @@ def make_shared_expert(seed: int, device: torch.device) -> Qwen3MoeMLP:
     return mlp
 
 
+def shared_expert_reference(mlp: Qwen3MoeMLP, x: torch.Tensor) -> torch.Tensor:
+    """A sigmoid-gated shared expert's output in float32."""
+    xf = x.float()
+    h = xf @ mlp.gate_up_proj.weight.float().T
+    a = torch.nn.functional.silu(h[:, :INTER]) * h[:, INTER:]
+    gate = torch.sigmoid(xf @ mlp.expert_gate.weight.float().T)
+    return gate * (a @ mlp.down_proj.weight.float().T)
+
+
 def new_layer(index: int, device: torch.device) -> MoERunner:
     """MoE layer `index` of a ModelOpt NVFP4 model, before loading."""
     with torch.device(device):

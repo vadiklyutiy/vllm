@@ -55,6 +55,7 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
     make_shared_expert,
     mega_moe_of,
     route,
+    shared_expert_reference,
 )
 from vllm import _custom_ops as ops
 from vllm.distributed import get_ep_group
@@ -494,12 +495,7 @@ def _shared_expert(env: dict[str, str], world_size: int, port: int | None):
             if fused != (lo <= m <= hi):
                 failures.append(f"{m} tokens: fused {fused}")
             out, routed = step(x, logits, hi), step(x, logits, 0)
-            xf = x.float()
-            h = xf @ mlp.gate_up_proj.weight.float().T
-            shared = torch.sigmoid(xf @ mlp.expert_gate.weight.float().T) * (
-                (torch.nn.functional.silu(h[:, :INTER]) * h[:, INTER:])
-                @ mlp.down_proj.weight.float().T
-            )
+            shared = shared_expert_reference(mlp, x)
             diff, want = out - routed, shared if fused else torch.zeros_like(shared)
             error = (diff - want).norm() / shared.norm()
             if not error < TAU_SHARED:
