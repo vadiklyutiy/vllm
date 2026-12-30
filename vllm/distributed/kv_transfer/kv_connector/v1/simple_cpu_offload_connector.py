@@ -91,6 +91,11 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             and extra_config.get("kv_offload_backend", "cpu") == "cpu"
         )
 
+    @classmethod
+    def resumes_requests_mid_block(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        # Hits are whole prefix-cached blocks.
+        return False
+
     def __init__(
         self,
         vllm_config: VllmConfig,

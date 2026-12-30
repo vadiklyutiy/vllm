@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -38,7 +39,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         rings = list(get_layers_from_vllm_config(vllm_config, QSARawKeyCache).values())
         self.qsa_rings = (
             QSARequestRings(rings, vllm_config, self.max_num_reqs, device)
-            if rings
+            if rings and QSARequestRings.supported(vllm_config)
             else None
         )
         config = self.model_config.hf_text_config
@@ -77,6 +78,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
             if isinstance(module, Qwen4ExpNGramEmbedding)
             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
         ]
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        if self.qsa_rings is not None:
+            self.qsa_rings.add_request(req_index, new_req_data.req_id)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables

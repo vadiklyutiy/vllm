@@ -1065,9 +1065,26 @@ class QSARequestRings:
     A paged ring takes a whole KV cache block per request for a few rows. Here
     row 0 is the null ring of padded and dummy batch rows, request slot `i`
     owns row `i + 1`, and `rows` maps the batch to ring rows. A ring holds only
-    the open compression group, so it is empty on every prefix-cache boundary;
-    a KV transfer that hands a request off mid-group does not carry it.
+    the open compression group, which is empty on every block boundary. A
+    request re-added to its own slot (a streaming input update) keeps its
+    ring; a slot taken over by another request is cleared.
     """
+
+    @staticmethod
+    def supported(vllm_config: VllmConfig) -> bool:
+        """Slot rings cannot follow a request that a KV connector resumes
+        mid-block, nor a streaming session displaced by elastic EP warmup."""
+        if vllm_config.parallel_config.enable_elastic_ep:
+            return False
+        kv_transfer_config = vllm_config.kv_transfer_config
+        if kv_transfer_config is None or kv_transfer_config.kv_connector is None:
+            return True
+        from vllm.distributed.kv_transfer.kv_connector.factory import (
+            KVConnectorFactory,
+        )
+
+        connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+        return not connector_cls.resumes_requests_mid_block(kv_transfer_config)
 
     def __init__(
         self,
@@ -1089,12 +1106,18 @@ class QSARequestRings:
             for layer in layers
         ]
         self.rows = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        self.owners: list[str | None] = [None] * max_num_reqs
         for layer in layers:
             layer.request_rows = self.rows
 
     def bind(self) -> None:
         for layer, ring in zip(self.layers, self.rings):
             layer.kv_cache = ring
+
+    def add_request(self, req_index: int, req_id: str) -> None:
+        if self.owners[req_index] != req_id:
+            self.owners[req_index] = req_id
+            torch._foreach_zero_([ring[req_index + 1] for ring in self.rings])
 
     def prepare(self, idx_mapping: torch.Tensor) -> None:
         num_reqs = idx_mapping.shape[0]

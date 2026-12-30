@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.config import KVTransferConfig, SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -1481,6 +1481,57 @@ def test_qsa_request_rings_leave_the_paged_kv_cache(
     rings.prepare(torch.tensor([2, 0]))
     assert raw.request_rows is not None
     assert raw.request_rows.tolist() == [3, 1, 0, 0]
+
+
+def test_qsa_request_rings_clear_a_slot_another_request_takes(
+    default_vllm_config: VllmConfig,
+) -> None:
+    """A recycled slot never shows the previous request's raw keys, while a
+    streaming input update re-added to its own slot keeps its open group."""
+    raw = _qsa_key_cache(block_size=48, compress_ratio=4)
+    rings = qsa_common.QSARequestRings(
+        [raw], default_vllm_config, max_num_reqs=2, device=torch.device("cpu")
+    )
+    rings.bind()
+    rings.add_request(0, "a")
+    raw.kv_cache.fill_(1)
+    rings.add_request(0, "a")
+    assert raw.kv_cache.eq(1).all()
+    rings.add_request(0, "b")
+    assert raw.kv_cache[1].eq(0).all()
+    assert raw.kv_cache[[0, 2]].eq(1).all()
+
+
+@pytest.mark.parametrize(
+    ("connectors", "supported"),
+    [
+        ([], True),
+        (["SimpleCPUOffloadConnector"], True),
+        (["NixlConnector"], False),
+        (["SimpleCPUOffloadConnector", "NixlConnector"], False),
+    ],
+)
+def test_qsa_request_rings_stay_paged_when_a_connector_resumes_mid_block(
+    connectors: list[str], supported: bool
+) -> None:
+    """A P/D hand-off resumes mid-group and only carries rings in the KV cache."""
+    kv_transfer_config = None
+    if len(connectors) == 1:
+        kv_transfer_config = KVTransferConfig(
+            kv_connector=connectors[0], kv_role="kv_both"
+        )
+    elif connectors:
+        kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": name, "kv_role": "kv_both"} for name in connectors
+                ]
+            },
+        )
+    config = VllmConfig(kv_transfer_config=kv_transfer_config)
+    assert qsa_common.QSARequestRings.supported(config) is supported
 
 
 def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:

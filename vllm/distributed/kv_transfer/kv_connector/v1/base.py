@@ -305,6 +305,16 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def resumes_requests_mid_block(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether a request may resume from loaded KV at a token that is not
+        on a KV cache block boundary, e.g. at a P/D hand-off cut.
+
+        Models then keep state that only covers a request's open block in the
+        KV cache, where the connector carries it.
+        """
+        return True
+
+    @classmethod
     def supports_checkpoint(cls, vllm_config: "VllmConfig") -> bool:
         """Whether a process checkpoint of the engine can be restored."""
         return False
