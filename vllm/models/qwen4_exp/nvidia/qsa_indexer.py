@@ -215,9 +215,12 @@ class QSAIndexer(nn.Module):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
             return None
-        raw = cast(QSAIndexerMetadata, metadata[self.raw_key_cache.prefix])
         compressed = cast(
             QSAIndexerMetadata, metadata[self.compressed_key_cache.prefix]
+        )
+        # Rings held per request slot come with the compressed cache's metadata.
+        raw = compressed.ring or cast(
+            QSAIndexerMetadata, metadata[self.raw_key_cache.prefix]
         )
         return raw, compressed
 

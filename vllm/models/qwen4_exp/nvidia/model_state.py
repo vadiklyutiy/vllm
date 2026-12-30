@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Model-runner state for Qwen4Exp PLE inputs."""
+"""Model-runner state for Qwen4Exp PLE inputs and QSA raw-key rings."""
 
 from typing import Any
 
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
+from ..common.qsa_indexer import QSARawKeyCache, QSARequestRings
 from .ngram_embedding import (
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
@@ -21,7 +24,8 @@ from .ngram_embedding import (
 
 
 class Qwen4ExpModelState(MambaHybridModelState):
-    """Add rollback-safe PLE n-gram context to the model inputs."""
+    """Add rollback-safe PLE n-gram context to the model inputs, and hold the
+    QSA raw-key rings per request slot."""
 
     def __init__(
         self,
@@ -31,6 +35,12 @@ class Qwen4ExpModelState(MambaHybridModelState):
         device: torch.device,
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
+        rings = list(get_layers_from_vllm_config(vllm_config, QSARawKeyCache).values())
+        self.qsa_rings = (
+            QSARequestRings(rings, vllm_config, self.max_num_reqs, device)
+            if rings
+            else None
+        )
         config = self.model_config.hf_text_config
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
         if not self.uses_ngram_embedding:
@@ -67,6 +77,18 @@ class Qwen4ExpModelState(MambaHybridModelState):
             if isinstance(module, Qwen4ExpNGramEmbedding)
             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
         ]
+
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.qsa_rings is not None:
+            self.qsa_rings.bind()
+
+    def prepare_attn(self, input_batch: InputBatch, *args, **kwargs) -> dict[str, Any]:
+        if self.qsa_rings is not None:
+            self.qsa_rings.prepare(input_batch.idx_mapping)
+        return super().prepare_attn(input_batch, *args, **kwargs)
 
     def _prepare_ngram_context(
         self,

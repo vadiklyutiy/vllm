@@ -5,14 +5,15 @@
 Each QSA layer keeps a fixed circular buffer of raw index keys (the
 compressor state) and one compressed key. MRoPE models pack exact three-axis
 positions beside the raw keys; text models derive group positions from
-logical positions. The compressor state uses one block per request, while
+logical positions. The compressor state uses one block per request, or one
+ring per request slot outside the paged KV cache (`QSARequestRings`), while
     the compressed owner uses `MLAAttentionSpec.tokens_per_state` so its block
 table follows the main KV-cache lifecycle. Their physical tensor storage is
 shared by the generic cache-layout planner.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import ClassVar
 
@@ -224,6 +225,8 @@ def _build_qsa_metadata_kernel(
     visible_blocks_ptr,
     slot_mapping_ptr,
     k_work_metadata_ptr,
+    ring_rows_ptr,
+    ring_slot_mapping_ptr,
     block_table_stride_0: tl.constexpr,
     block_table_stride_1: tl.constexpr,
     num_reqs,
@@ -234,6 +237,7 @@ def _build_qsa_metadata_kernel(
     storage_block_size: tl.constexpr,
     compress_ratio: tl.constexpr,
     circular_buffer_size: tl.constexpr,
+    ring_size: tl.constexpr,
     num_block_table_columns: tl.constexpr,
     launch_pdl: tl.constexpr,
     TOKEN_BLOCK_SIZE: tl.constexpr,
@@ -287,6 +291,8 @@ def _build_qsa_metadata_kernel(
         ),
     ).to(tl.int32)
     tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
+    # Dummy and padding tokens store no KV.
+    stored = tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
 
     # circular_buffer_size is constexpr, so each builder instance compiles out
     # the other QSA cache owner's slot-mapping rule.
@@ -323,10 +329,7 @@ def _build_qsa_metadata_kernel(
             mask=valid,
             other=-1,
         )
-        valid &= physical_block >= 0
-        valid &= (
-            tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
-        )
+        valid &= (physical_block >= 0) & stored
         slot = physical_block * storage_block_size + (
             compressed_position % storage_block_size
         )
@@ -334,6 +337,23 @@ def _build_qsa_metadata_kernel(
         tl.store(
             slot_mapping_ptr + token_idx,
             tl.where(valid, slot, -1),
+            mask=store_mask,
+        )
+    if ring_rows_ptr is not None:
+        # Rings held per request slot: a dummy batch names live slots, so only
+        # tokens that store KV may write.
+        ring_row = tl.load(ring_rows_ptr + request_idx, mask=mapped, other=0)
+        ring_valid = (
+            stored
+            & (logical_position >= 0)
+            & (token_idx + ring_size >= query_end)
+            & (ring_row > 0)
+        )
+        tl.store(
+            ring_slot_mapping_ptr + token_idx,
+            tl.where(
+                ring_valid, ring_row * ring_size + logical_position % ring_size, -1
+            ),
             mask=store_mask,
         )
     work_tile_start = pid * WORK_BLOCK_SIZE
@@ -410,8 +430,15 @@ def build_qsa_metadata_triton(
     circular_buffer_size: int = 0,
     k_work_metadata_buffer: torch.Tensor | None = None,
     request_capacity: int | None = None,
+    ring_rows: torch.Tensor | None = None,
+    ring_slot_mapping: torch.Tensor | None = None,
+    ring_size: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build QSA indexer cache and optional pre-indexer work metadata."""
+    """Build QSA indexer cache and optional pre-indexer work metadata.
+
+    With `ring_rows` (each request's ring row), also fill `ring_slot_mapping`
+    for the per-request rings of `ring_size` rows.
+    """
     num_tokens = common_attn_metadata.num_actual_tokens
     token_to_req = token_to_req_buffer[:num_tokens]
     logical_positions = logical_positions_buffer[:num_tokens]
@@ -433,6 +460,9 @@ def build_qsa_metadata_triton(
         compress_ratio=compress_ratio,
         circular_buffer_size=circular_buffer_size,
         request_capacity=request_capacity,
+        ring_rows=ring_rows,
+        ring_slot_mapping=ring_slot_mapping,
+        ring_size=ring_size,
     )
     if circular_buffer_size == 0 and compress_ratio == 1:
         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
@@ -454,6 +484,9 @@ def _launch_qsa_metadata_kernel(
     compress_ratio: int,
     circular_buffer_size: int,
     request_capacity: int | None,
+    ring_rows: torch.Tensor | None = None,
+    ring_slot_mapping: torch.Tensor | None = None,
+    ring_size: int = 0,
 ) -> None:
     """Fill QSA metadata in place; capture-safe given fixed shapes and scalars."""
     num_tokens = token_to_req.shape[0]
@@ -488,6 +521,8 @@ def _launch_qsa_metadata_kernel(
         visible_blocks,
         slot_mapping,
         k_work_metadata_buffer,
+        ring_rows,
+        ring_slot_mapping,
         block_table.stride(0),
         block_table.stride(1),
         num_reqs,
@@ -498,6 +533,7 @@ def _launch_qsa_metadata_kernel(
         storage_block_size,
         compress_ratio,
         circular_buffer_size,
+        ring_size,
         block_table.shape[1],
         launch_pdl=_metadata_launch_pdl(),
         TOKEN_BLOCK_SIZE=128,
@@ -519,6 +555,9 @@ def _build_qsa_metadata_torch(
     circular_buffer_size: int = 0,
     k_work_metadata_buffer: torch.Tensor | None = None,
     request_capacity: int | None = None,
+    ring_rows: torch.Tensor | None = None,
+    ring_slot_mapping: torch.Tensor | None = None,
+    ring_size: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     del request_capacity
     num_tokens = common_attn_metadata.num_actual_tokens
@@ -571,6 +610,16 @@ def _build_qsa_metadata_torch(
         slot_mapping.masked_fill_(
             common_attn_metadata.slot_mapping[:num_tokens] < 0, -1
         )
+    if ring_rows is not None:
+        assert ring_slot_mapping is not None
+        circular_qsa_slot_mapping(
+            ring_rows[:, None],
+            token_to_req,
+            logical_positions,
+            ring_size,
+            query_start_loc=common_attn_metadata.query_start_loc,
+            out=ring_slot_mapping,
+        ).masked_fill_(common_attn_metadata.slot_mapping[:num_tokens] < 0, -1)
     if k_work_metadata_buffer is not None:
         query_lens = (
             common_attn_metadata.query_start_loc[1:]
@@ -644,6 +693,9 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Key rows per physical cache block.
     storage_block_size: int
     compress_ratio: int
+    # The raw-key rings' metadata when they are held per request slot, built
+    # with the compressed cache's.
+    ring: "QSAIndexerMetadata | None" = field(default=None, kw_only=True)
 
 
 class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
@@ -651,6 +703,10 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = HAS_TRITON
+    # Batch rows of the per-request rings (`QSARequestRings`), mapped by the
+    # compressed cache's builder.
+    request_rows: torch.Tensor | None = None
+    ring_size: int = 0
 
     @property
     def _build_k_work(self) -> bool:
@@ -707,6 +763,15 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             self.k_work_metadata_buffer = torch.empty(
                 0, 2, dtype=torch.int32, device=device
             )
+        if not self.is_circular_buffer:
+            rings = get_layers_from_vllm_config(vllm_config, QSARawKeyCache)
+            ring = next(iter(rings.values()), None)
+            if ring is not None and ring.request_rows is not None:
+                self.request_rows = ring.request_rows
+                self.ring_size = ring.get_block_size_alignment(vllm_config)
+                self.ring_slot_mapping_buffer = torch.empty(
+                    max_tokens, dtype=torch.int64, device=device
+                )
 
     def build(
         self,
@@ -746,6 +811,9 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                 num_tokens + (self.compress_ratio - 1) * num_requests
             ) // self.compress_ratio
             k_work_metadata = self.k_work_metadata_buffer[:max_num_work]
+        ring_slot_mapping = None
+        if self.request_rows is not None:
+            ring_slot_mapping = self.ring_slot_mapping_buffer[:num_tokens]
         token_to_req, logical_positions, visible_blocks, slot_mapping = (
             build_qsa_metadata(
                 common_attn_metadata,
@@ -760,9 +828,12 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                 ),
                 k_work_metadata_buffer=k_work_metadata if build_k_work else None,
                 request_capacity=request_capacity,
+                ring_rows=self.request_rows,
+                ring_slot_mapping=ring_slot_mapping,
+                ring_size=self.ring_size,
             )
         )
-        return QSAIndexerMetadata(
+        metadata = QSAIndexerMetadata(
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=slot_mapping,
             seq_lens=common_attn_metadata.seq_lens,
@@ -783,6 +854,15 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
         )
+        if self.request_rows is not None:
+            metadata.ring = replace(
+                metadata,
+                block_table=self.request_rows[: common_attn_metadata.num_reqs, None],
+                slot_mapping=ring_slot_mapping,
+                storage_block_size=self.ring_size,
+                compress_ratio=1,
+            )
+        return metadata
 
     def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
         if metadata.num_actual_tokens == 0:
@@ -804,6 +884,11 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                 self.kv_cache_spec.block_size if self.is_circular_buffer else 0
             ),
             request_capacity=self.request_capacity if build_k_work else None,
+            ring_rows=self.request_rows,
+            ring_slot_mapping=(
+                None if metadata.ring is None else metadata.ring.slot_mapping
+            ),
+            ring_size=self.ring_size,
         )
 
 
@@ -918,6 +1003,8 @@ class QSARawKeyCache(_QSAIndexerCache):
 
     _BF16_PER_INT64 = 4
     _NUM_ROPE_AXES = 3
+    # Set when `QSARequestRings` holds the rings instead of the paged KV cache.
+    request_rows: torch.Tensor | None = None
 
     def __init__(self, *, cache_rope_positions: bool = False, **kwargs) -> None:
         key_head_size = int(kwargs.pop("head_size"))
@@ -948,7 +1035,9 @@ class QSARawKeyCache(_QSAIndexerCache):
         """Round the span up to a power of two for the attention block-size LCM."""
         return next_power_of_2(self.compress_ratio + vllm_config.num_speculative_tokens)
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        if self.request_rows is not None:
+            return None
         # Hold the open group's committed keys plus every row a speculative
         # step stores before acceptance is known, rounded up to a power of two so
         # the ring divides the attention block size (it joins the LCM that sets
@@ -968,6 +1057,49 @@ class QSARawKeyCache(_QSAIndexerCache):
             dtype=self.dtype,
         )
         return CircularBufferManager.layer_config(spec)
+
+
+class QSARequestRings:
+    """The raw-key rings of every QSA layer, one per MRV2 request slot.
+
+    A paged ring takes a whole KV cache block per request for a few rows. Here
+    row 0 is the null ring of padded and dummy batch rows, request slot `i`
+    owns row `i + 1`, and `rows` maps the batch to ring rows. A ring holds only
+    the open compression group, so it is empty on every prefix-cache boundary;
+    a KV transfer that hands a request off mid-group does not carry it.
+    """
+
+    def __init__(
+        self,
+        layers: list[QSARawKeyCache],
+        vllm_config: VllmConfig,
+        max_num_reqs: int,
+        device: torch.device,
+    ) -> None:
+        self.layers = layers
+        self.rings = [
+            torch.zeros(
+                max_num_reqs + 1,
+                layer.get_block_size_alignment(vllm_config),
+                1,
+                layer.head_size,
+                dtype=layer.dtype,
+                device=device,
+            )
+            for layer in layers
+        ]
+        self.rows = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        for layer in layers:
+            layer.request_rows = self.rows
+
+    def bind(self) -> None:
+        for layer, ring in zip(self.layers, self.rings):
+            layer.kv_cache = ring
+
+    def prepare(self, idx_mapping: torch.Tensor) -> None:
+        num_reqs = idx_mapping.shape[0]
+        torch.add(idx_mapping, 1, out=self.rows[:num_reqs])
+        self.rows[num_reqs:].zero_()
 
 
 class QSACompressedKeyCache(_QSAIndexerCache):
@@ -990,6 +1122,7 @@ __all__ = [
     "QSACompressedKeyCache",
     "QSAIndexerMetadata",
     "QSARawKeyCache",
+    "QSARequestRings",
     "QSAIndexerMetadataBuilder",
     "QSAIndexerBackend",
     "canonical_qsa_rope_positions",

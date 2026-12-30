@@ -1265,6 +1265,105 @@ def test_qsa_circular_buffer_metadata_keeps_only_each_requests_suffix() -> None:
     assert builder.build(0, common).slot_mapping.tolist() == [-1] * 16
 
 
+@requires_qsa_metadata_kernels
+def test_qsa_request_ring_metadata_keeps_only_each_requests_suffix() -> None:
+    """The compressed cache's builder maps rings held per request slot."""
+    device = torch.device("cuda")
+    builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
+    builder.compress_ratio = 4
+    builder.reorder_batch_threshold = 1
+    builder.is_circular_buffer = False
+    builder.storage_block_size = 16
+    builder.request_capacity = 3
+    builder.token_to_req_buffer = torch.empty(16, dtype=torch.int32, device=device)
+    builder.slot_mapping_buffer = torch.empty(16, dtype=torch.int64, device=device)
+    builder.logical_positions_buffer = torch.empty(16, dtype=torch.int64, device=device)
+    builder.visible_blocks_buffer = torch.empty(16, dtype=torch.int32, device=device)
+    builder.k_work_metadata_buffer = torch.empty(8, 2, dtype=torch.int32, device=device)
+    # Ring rows are request slots + 1; the padded request is on the null ring.
+    builder.request_rows = torch.tensor([1, 3, 0, 0], dtype=torch.int32, device=device)
+    builder.ring_size = 4
+    builder.ring_slot_mapping_buffer = torch.empty(16, dtype=torch.int64, device=device)
+    query_start_loc = torch.tensor([0, 7, 13, 13], dtype=torch.int32, device=device)
+    token_to_req = torch.tensor([0] * 7 + [1] * 6 + [0] * 3, device=device)
+    slot_mapping = torch.tensor(list(range(13)) + [-1] * 3, device=device)
+    common = SimpleNamespace(
+        num_actual_tokens=16,
+        num_reqs=3,
+        max_query_len=7,
+        max_seq_len=11,
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc.cpu(),
+        seq_lens=torch.tensor([9, 11, 0], dtype=torch.int32, device=device),
+        slot_mapping=slot_mapping,
+        block_table_tensor=torch.ones((3, 1), dtype=torch.int32, device=device),
+        token_to_req_indices=lambda buffer: buffer.copy_(token_to_req),
+    )
+
+    ring = builder.build(0, common).ring
+    assert ring is not None
+    assert ring.block_table.tolist() == [[1], [3], [0]]
+    suffix = [-1, -1, -1, 5, 6, 7, 4, -1, -1, 15, 12, 13, 14, -1, -1, -1]
+    assert ring.slot_mapping.tolist() == suffix
+
+    # A dummy batch names live request slots, but stores no KV.
+    slot_mapping.fill_(-1)
+    ring = builder.build(0, common).ring
+    assert ring is not None
+    assert ring.slot_mapping.tolist() == [-1] * 16
+
+
+@requires_qsa_metadata_kernels
+@pytest.mark.parametrize("seed", range(4))
+def test_qsa_request_ring_maps_like_the_paged_ring(seed: int) -> None:
+    """With the ring rows as block ids, both owners map tokens identically."""
+    device = torch.device("cuda")
+    gen = torch.Generator().manual_seed(seed)
+    num_reqs, ring_size = 9, 8
+    query_lens = torch.randint(0, 20, (num_reqs,), generator=gen)
+    seq_lens = query_lens + torch.randint(0, 50, (num_reqs,), generator=gen)
+    query_start_loc = torch.zeros(num_reqs + 1, dtype=torch.int32)
+    torch.cumsum(query_lens, 0, out=query_start_loc[1:])
+    num_tokens = int(query_start_loc[-1]) + 5  # Trailing graph padding.
+    rows = (torch.randperm(num_reqs, generator=gen) + 1).to(torch.int32).to(device)
+    slot_mapping = torch.arange(num_tokens, device=device)
+    slot_mapping[int(query_start_loc[-1]) :] = -1
+
+    def common(block_table: torch.Tensor) -> SimpleNamespace:
+        return SimpleNamespace(
+            num_actual_tokens=num_tokens,
+            query_start_loc=query_start_loc.to(device),
+            seq_lens=seq_lens.to(dtype=torch.int32, device=device),
+            slot_mapping=slot_mapping,
+            block_table_tensor=block_table,
+        )
+
+    def buffers() -> list[torch.Tensor]:
+        return [
+            torch.empty(num_tokens, dtype=dtype, device=device)
+            for dtype in (torch.int32, torch.int64, torch.int32, torch.int64)
+        ]
+
+    paged = qsa_common.build_qsa_metadata_triton(
+        common(rows[:, None]),
+        *buffers(),
+        storage_block_size=ring_size,
+        compress_ratio=1,
+        circular_buffer_size=ring_size,
+    )[3]
+    ring_slot_mapping = torch.empty(num_tokens, dtype=torch.int64, device=device)
+    qsa_common.build_qsa_metadata_triton(
+        common(torch.ones(num_reqs, 4, dtype=torch.int32, device=device)),
+        *buffers(),
+        storage_block_size=16,
+        compress_ratio=4,
+        ring_rows=rows,
+        ring_slot_mapping=ring_slot_mapping,
+        ring_size=ring_size,
+    )
+    assert torch.equal(ring_slot_mapping, paged)
+
+
 @pytest.mark.parametrize("chunk_start", list(range(8)))
 def test_qsa_circular_buffer_survives_one_speculative_step(chunk_start: int) -> None:
     """A speculative step must not overwrite the open group's committed keys.
@@ -1365,6 +1464,25 @@ def test_qsa_ring_capacity_covers_one_speculative_step(
     assert raw.get_kv_cache_config(default_vllm_config).spec.block_size == expected
 
 
+def test_qsa_request_rings_leave_the_paged_kv_cache(
+    default_vllm_config: VllmConfig,
+) -> None:
+    """Rings held per request slot need no KV cache; row 0 is the null ring."""
+    raw = _qsa_key_cache(block_size=48, compress_ratio=4, cache_rope_positions=True)
+    assert raw.get_kv_cache_config(default_vllm_config) is not None
+    rings = qsa_common.QSARequestRings(
+        [raw], default_vllm_config, max_num_reqs=4, device=torch.device("cpu")
+    )
+    assert raw.get_kv_cache_config(default_vllm_config) is None
+
+    rings.bind()
+    assert raw.kv_cache.shape == (5, 4, 1, raw.head_size)
+    assert raw.rope_position_cache is not None
+    rings.prepare(torch.tensor([2, 0]))
+    assert raw.request_rows is not None
+    assert raw.request_rows.tolist() == [3, 1, 0, 0]
+
+
 def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:
     """`--kv-cache-dtype-skip-layers` keeps the listed QSA layers unquantized.
 
@@ -1418,7 +1536,7 @@ def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("kind", ["circular", "compressed", "uncompressed"])
+@pytest.mark.parametrize("kind", ["circular", "compressed", "uncompressed", "ring"])
 def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
     """Captured update_draft_decode_metadata() matches build() on new live inputs."""
     num_reqs = 8
@@ -1437,14 +1555,22 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
             num_kv_heads=1,
             head_size=128,
             dtype=torch.bfloat16,
-            tokens_per_state=4 if kind == "compressed" else 1,
+            tokens_per_state=1 if kind == "uncompressed" else 4,
         )
     )
     cfg = SimpleNamespace(
         speculative_config=None,
+        num_speculative_tokens=3,
+        compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=64, max_num_seqs=16),
     )
+    rings = None
+    if kind == "ring":
+        # The compressed cache's builder also maps the per-request rings.
+        raw = _qsa_key_cache(block_size=64, compress_ratio=4)
+        cfg.compilation_config.static_forward_context[raw.prefix] = raw
+        rings = qsa_common.QSARequestRings([raw], cfg, num_reqs, device)  # type: ignore[arg-type]
 
     def new_builder() -> QSAIndexerMetadataBuilder:
         return QSAIndexerMetadataBuilder(spec, ["indexer"], cfg, device)  # type: ignore[arg-type]
@@ -1468,6 +1594,8 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
             live_slots[0] = -1
         slots.copy_(torch.tensor(live_slots + [-1] * (num_reqs - live)))
         block_table.copy_(torch.randint(1, 1 << 12, block_table.shape))
+        if rings is not None:
+            rings.prepare(torch.randperm(num_reqs, device=device)[:live])
         return CommonAttentionMetadata(
             query_start_loc=qsl,
             query_start_loc_cpu=qsl_cpu,
@@ -1487,7 +1615,7 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
     with torch.cuda.graph(graph):
         builder.update_draft_decode_metadata(metadata)
 
-    fields = [f.name for f in dataclasses.fields(metadata)]
+    fields = [f.name for f in dataclasses.fields(metadata) if f.name != "ring"]
     # Outputs the replay must rewrite; uncompressed slot_mapping aliases the input.
     outputs = ["token_to_req", "logical_positions", "visible_blocks", "k_work_metadata"]
     if kind != "uncompressed":
@@ -1496,6 +1624,8 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
         common = make_common(live, base, unmap_req0)
         for name in outputs:
             getattr(metadata, name).fill_(1 << 20)
+        if metadata.ring is not None:
+            metadata.ring.slot_mapping.fill_(1 << 20)
         graph.replay()
         torch.accelerator.synchronize()
         expected = new_builder().build(0, common)
@@ -1505,6 +1635,10 @@ def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
                 assert torch.equal(actual, want), name
             else:
                 assert actual == want, name
+        assert (metadata.ring is None) == (rings is None)
+        if metadata.ring is not None:
+            assert expected.ring is not None
+            assert torch.equal(metadata.ring.slot_mapping, expected.ring.slot_mapping)
 
 
 @requires_qsa_kernels
@@ -1631,6 +1765,8 @@ def test_qsa_triton_metadata_matches_pytorch(
         if max_num_work
         else None
     )
+    ring_rows = torch.arange(1, num_reqs + 1, dtype=torch.int32, device=device)
+    actual_ring = torch.empty(num_tokens, dtype=torch.int64, device=device)
     actual_buffers = make_buffers()
     actual = qsa_common.build_qsa_metadata_triton(
         common,
@@ -1639,11 +1775,15 @@ def test_qsa_triton_metadata_matches_pytorch(
         compress_ratio=compress_ratio,
         k_work_metadata_buffer=actual_k_work,
         request_capacity=num_reqs,
+        ring_rows=ring_rows,
+        ring_slot_mapping=actual_ring,
+        ring_size=4,
     )
 
     expected_k_work = (
         torch.empty_like(actual_k_work) if actual_k_work is not None else None
     )
+    expected_ring = torch.empty_like(actual_ring)
     expected_buffers = make_buffers()
     expected = qsa_common._build_qsa_metadata_torch(
         common,
@@ -1652,12 +1792,16 @@ def test_qsa_triton_metadata_matches_pytorch(
         compress_ratio=compress_ratio,
         k_work_metadata_buffer=expected_k_work,
         request_capacity=num_reqs,
+        ring_rows=ring_rows,
+        ring_slot_mapping=expected_ring,
+        ring_size=4,
     )
 
     for actual_tensor, expected_tensor in zip(actual, expected):
         torch.testing.assert_close(actual_tensor, expected_tensor)
     if actual_k_work is not None:
         torch.testing.assert_close(actual_k_work, expected_k_work)
+    torch.testing.assert_close(actual_ring, expected_ring)
 
 
 @requires_qsa_metadata_kernels
